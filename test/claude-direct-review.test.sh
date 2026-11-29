@@ -12,8 +12,8 @@
 #   3. Behavioral tests on .github/actions/stage-review-skills/log-claude-denials.sh.
 #   4. Behavioral tests on the real extracted "Post PR review" JS block.
 #   5. Behavioral tests on extracted "Build review context" / "Fetch and
-#      sanitize PR metadata", direct fetch-pr-metadata.sh sanitizer tests,
-#      "Check Test Requirements", and "Extract and validate Claude review".
+#      sanitize PR metadata", direct fetch-pr-metadata.sh GraphQL bodyText
+#      helper tests, "Check Test Requirements", and "Extract and validate Claude review".
 #
 # Requires: bash (3.2+), python3 with PyYAML, node, git, openssl.
 # Usage: bash test/claude-direct-review.test.sh
@@ -852,12 +852,14 @@ else
   bad "Fetch and sanitize PR metadata: CHECKOUT_OK=failure ignores planted _pw script, warns, writes minimal empty JSON" "rc=0 OK + ::warning::" "rc=$fm_rc $fm_res log=[$(cat "$FM_LOG")]"
 fi
 
-# 5A-3: Direct behavioral & CommonMark sanitizer tests on fetch-pr-metadata.sh
+# 5A-3: Direct behavioral tests on fetch-pr-metadata.sh (GraphQL bodyText + fail-closed fallback)
 cat > "$WORKDIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -u
-if [ "${1:-}" = "pr" ] && [ "${2:-}" = "view" ]; then
-  case "${GH_VIEW_MODE:-ok}" in
+[ -n "${GH_CALLS_LOG:-}" ] && printf '%s\n' "$*" >> "$GH_CALLS_LOG"
+[ -n "${GH_ARGS_FILE:-}" ] && printf '%s\n' "$@" > "$GH_ARGS_FILE"
+if [ "${1:-}" = "api" ] && [ "${2:-}" = "graphql" ]; then
+  case "${GH_GQL_MODE:-ok}" in
     ok)      cat "$GH_META_FILE"; exit 0 ;;
     invalid) printf '{not-valid-json'; exit 0 ;;
     fail)    echo "gh: API error" >&2; exit 1 ;;
@@ -867,237 +869,98 @@ echo "stub gh: unexpected: $*" >&2; exit 64
 STUB
 chmod +x "$WORKDIR/bin/gh"
 
-META_DEST="$WORKDIR/meta-out/pr-metadata.json"; META_LOG="$WORKDIR/fetch-meta.log"
-run_fetch_meta() {
-  rm -f -- "$META_DEST"
-  env -u GITHUB_EVENT_PATH PATH="$WORKDIR/bin:$PATH" GH_TOKEN=dummy REPO=example-org/example-repo PR_NUMBER=42 DEST="$META_DEST" "$@" \
-    "$BASH" "$FETCH_META_SCRIPT" > "$META_LOG" 2>&1
-}
+python3 -B - "$WORKDIR" "$WORKDIR/bin:$PATH" "$FETCH_META_SCRIPT" "$BASH" > "$WORKDIR/fetch-meta.tsv" <<'PY' || { echo "ERROR: fetch-pr-metadata runner failed" >&2; exit 1; }
+import json, os, pathlib, re, subprocess, sys
 
-python3 -B - "$WORKDIR/raw-meta.json" "$WORKDIR/raw-meta-partial.json" "$WORKDIR/event.json" "$WORKDIR/event-large.json" <<'PY'
-import json, sys
-json.dump({
-    "title": "Fix parser<!-- hidden --> <!<x>-- nested -->\u200b\u200f\u202e\u034f\u180e\x07<<!--c-->script>body</script> bug",
-    "body": (
-        "Summary\r\n\tLink: <https://example.com/a?b=1&c=2>\n"
-        "<!-- note <https://a.example/foo-->"
-        "<custom role='a,b'>inner</custom>"
-        "<!<b>-- nest --><<!--x-->img src=x>\u200b\x00\x1f "
-        "if a < b and c > d: ok -> yes"
-    ),
-    "author": {"login": "octo\u200bcat<!--x-->"},
-    "changedFiles": 1, "additions": 2, "deletions": 3,
-}, open(sys.argv[1], "w", encoding="utf-8"))
-json.dump({
-    "title": "Partial API", "body": "Body text", "author": {},
-    "changedFiles": 2, "additions": 4, "deletions": 1,
-}, open(sys.argv[2], "w", encoding="utf-8"))
-json.dump({
-    "pull_request": {
-        "title": "Env title<!-- c --><!<x>-- nest -->\u200b\u034f ok",
-        "body": "Line 1\r\n<<!--c-->script>x</script>\u202e\x07Line 2",
-        "user": {"login": "fallback-author"},
-    }
-}, open(sys.argv[3], "w", encoding="utf-8"))
-json.dump({
-    "pull_request": {
-        "title": "Large UTF-8 PR",
-        "body": ("\u6f22" * 50000) + "<!-- hidden -->" + ("a" * 20000),
-        "user": {"login": "utf8-author"},
-    }
-}, open(sys.argv[4], "w", encoding="utf-8"))
-PY
-
-if run_fetch_meta GH_VIEW_MODE=ok GH_META_FILE="$WORKDIR/raw-meta.json"; then fm_ok_rc=0; else fm_ok_rc=$?; fi
-fm_ok_res="$(python3 -B - "$META_DEST" <<'PY'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-if not p.is_file(): print("FAIL missing"); sys.exit(0)
-m = json.loads(p.read_text("utf-8"))
-all_s = m["title"] + "\n" + m["body"] + "\n" + m["author"]["login"]
-leaks = [k for k in ("<!--", "-->", "<script", "</script", "<custom", "<img", "a.example/foo", "\u200b", "\u200f", "\u202e", "\u034f", "\u180e", "\x07", "\x00", "\x1f", "\r") if k in all_s]
-ok = (
-    not leaks and "Fix parser" in m["title"] and "bug" in m["title"]
-    and "Summary\n\tLink: https://example.com/a?b=1&c=2\n" in m["body"]
-    and "if a < b and c > d: ok -> yes" in m["body"]
-    and m["author"]["login"] == "octocat"
-    and (m["changedFiles"], m["additions"], m["deletions"]) == (1, 2, 3)
-)
-print("OK" if ok else f"FAIL leaks={leaks!r} m={m!r}")
-PY
-)"
-if [ "$fm_ok_rc" -eq 0 ] && [ "$fm_ok_res" = "OK" ]; then
-  ok "fetch-pr-metadata.sh: gh pr view ok sanitizes comments/tags/invisible chars, unwraps autolink, preserves counts"
-else
-  bad "fetch-pr-metadata.sh: gh pr view ok sanitizes comments/tags/invisible chars, unwraps autolink, preserves counts" "rc=0 OK" "rc=$fm_ok_rc $fm_ok_res log=[$(cat "$META_LOG")]"
-fi
-
-for fb_mode in fail invalid; do
-  if run_fetch_meta GH_VIEW_MODE="$fb_mode" GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event.json"; then fb_rc=0; else fb_rc=$?; fi
-  fb_res="$(python3 -B -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); m=json.loads(p.read_text("utf-8")) if p.is_file() else {}; print("OK" if m.get("title")=="Env title ok" and m.get("body")=="Line 1\nxLine 2" and (m.get("author") or {}).get("login")=="fallback-author" and m.get("changedFiles") is None and m.get("additions") is None and m.get("deletions") is None else repr(m))' "$META_DEST")"
-  if [ "$fb_rc" -eq 0 ] && [ "$fb_res" = "OK" ] && grep -F -q "::warning::" "$META_LOG"; then
-    ok "fetch-pr-metadata.sh: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH"
-  else
-    bad "fetch-pr-metadata.sh: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH" "rc=0 OK + ::warning::" "rc=$fb_rc $fb_res"
-  fi
-done
-
-if run_fetch_meta GH_VIEW_MODE=ok GH_META_FILE="$WORKDIR/raw-meta-partial.json" GITHUB_EVENT_PATH="$WORKDIR/event.json"; then pa_rc=0; else pa_rc=$?; fi
-pa_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); print("OK" if m.get("title")=="Partial API" and m.get("body")=="Body text" and (m.get("author") or {}).get("login")=="fallback-author" and (m.get("changedFiles"),m.get("additions"),m.get("deletions"))==(2,4,1) else repr(m))' "$META_DEST" 2>&1)"
-if [ "$pa_rc" -eq 0 ] && [ "$pa_res" = "OK" ]; then
-  ok "fetch-pr-metadata.sh: partial API metadata missing author.login falls back to GITHUB_EVENT_PATH login"
-else
-  bad "fetch-pr-metadata.sh: partial API metadata missing author.login falls back to GITHUB_EVENT_PATH login" "rc=0 OK" "rc=$pa_rc $pa_res"
-fi
-
-if run_fetch_meta GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event-large.json"; then lg_rc=0; else lg_rc=$?; fi
-lg_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); b=m.get("body",""); t=m.get("title"); want=("\u6f22"*50000)+("a"*(65536-50000-len("<!-- hidden -->"))); print("OK" if t=="Large UTF-8 PR" and b==want and len(b)<=65536 and "<!--" not in b and (m.get("author") or {}).get("login")=="utf8-author" else f"FAIL len={len(b)} title={t!r}")' "$META_DEST" 2>&1)"
-if [ "$lg_rc" -eq 0 ] && [ "$lg_res" = "OK" ]; then
-  ok "fetch-pr-metadata.sh: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars"
-else
-  bad "fetch-pr-metadata.sh: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars" "rc=0 OK" "rc=$lg_rc $lg_res"
-fi
-
-for ev_case in "unset|" "missing|$WORKDIR/no-such-event.json"; do
-  ev_lbl="${ev_case%%|*}"; ev_val="${ev_case#*|}"
-  if [ -n "$ev_val" ]; then
-    run_fetch_meta GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$ev_val"; ev_rc=$?
-  else
-    run_fetch_meta GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json"; ev_rc=$?
-  fi
-  ev_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); print("OK" if m.get("title")=="" and m.get("body")=="" and (m.get("author") or {}).get("login")=="" and m.get("changedFiles") is None else repr(m))' "$META_DEST" 2>&1)"
-  if [ "$ev_rc" -eq 0 ] && [ "$ev_res" = "OK" ]; then
-    ok "fetch-pr-metadata.sh: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly"
-  else
-    bad "fetch-pr-metadata.sh: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly" "rc=0 OK" "rc=$ev_rc $ev_res"
-  fi
-done
-
-# CommonMark code-span/fence preservation, breakout guards, unclosed-HTML truncation, and 64 KiB perf (<5s each)
-python3 -B - "$WORKDIR/bin:$PATH" "$WORKDIR/raw-meta-san.json" "$META_DEST" "$FETCH_META_SCRIPT" "$BASH" > "$WORKDIR/sanitize.tsv" <<'PY' || { echo "ERROR: sanitize runner failed" >&2; exit 1; }
-import json, os, pathlib, subprocess, sys, time
-
-path_v, meta_f, dest_f, script, bash = sys.argv[1:6]
-dest_p = pathlib.Path(dest_f)
-base_env = dict(
-    os.environ, PATH=path_v, GH_TOKEN="dummy", REPO="example-org/example-repo",
-    PR_NUMBER="42", DEST=dest_f, GH_VIEW_MODE="ok", GH_META_FILE=meta_f,
-)
-base_env.pop("GITHUB_EVENT_PATH", None)
-MARK = "[unclosed HTML stripped]"
-
-
-def run_san(title, body):
-    json.dump({"title": title, "body": body, "author": {"login": "octocat"}, "changedFiles": 1, "additions": 1, "deletions": 1}, open(meta_f, "w", encoding="utf-8"))
-    t0 = time.monotonic()
-    proc = subprocess.run([bash, script], env=base_env, capture_output=True, text=True)
-    dt = time.monotonic() - t0
-    return proc.returncode, dt, json.loads(dest_p.read_text("utf-8")) if dest_p.is_file() else {}
+wd, path_v, script, bash = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+dest_p, calls_p, args_p, meta_p, ev_p, ev_large_p = (wd / p for p in ("meta-out/pr-metadata.json", "gh-calls.log", "gh-args.txt", "gql-meta.json", "event.json", "event-large.json"))
+json.dump({"pull_request": {"title": "Env title\u200b\u034f\r\nok", "body": "Raw event body must never appear", "user": {"login": "fallback\u200b-author"}}}, open(ev_p, "w", encoding="utf-8"))
+json.dump({"pull_request": {"title": ("\u6f22" * 50000) + "\u200b" + ("a" * 20000), "body": "\u6f22" * 50000, "user": {"login": "utf8-author"}}}, open(ev_large_p, "w", encoding="utf-8"))
 
 
 def emit(name, ok_v, exp="", act=""):
     print(f"PASS\t{name}" if ok_v else f"FAIL\t{name}\t{exp}\t{str(act).replace(chr(10), ' ')}")
 
 
-# CommonMark code-span / fence preservation, breakout guards, unclosed HTML, math, reconstitution
-cases = (
-    ("backticked HTML tokens preserved verbatim", "Handles `<!--`, `<div`, `<https://example.com>`, and `-->` safely.", "Handles `<!--`, `<div`, `<https://example.com>`, and `-->` safely."),
-    ("backtick fence preserves HTML while stripping invisible/bidi chars", "Before\n```html\n<!-- comment -->\n<div\u202e\u200b\u034f\u180e>hi</div>\n```\nAfter", "Before\n```html\n<!-- comment -->\n<div>hi</div>\n```\nAfter"),
-    ("tilde fence preserves HTML while stripping invisible/bidi chars", "Before\n~~~xml\n<tag attr=\"x\u200b\">\n<!-- keep -->\n~~~\nAfter", "Before\n~~~xml\n<tag attr=\"x\">\n<!-- keep -->\n~~~\nAfter"),
-    ("invalid backtick-in-info-string fence does not shield HTML comment", "```lang`x\n<!-- hidden -->\nvisible", "```lang`x\n\nvisible"),
-    ("backticks inside real HTML comment stripped with comment", "Visible <!-- `code` hidden --> after", "Visible  after"),
-    ("unclosed inline backtick does not shield unclosed HTML comment", "Visible `unclosed <!-- hidden", f"Visible `unclosed {MARK}"),
-    ("odd-backslash escaped opening backtick does not shield HTML comment", r"Visible \`<!-- hidden -->` after", r"Visible \`` after"),
-    ("cross-paragraph backtick does not shield HTML comment", "Visible `p1\n\n<!-- hidden\n\np2`", f"Visible `p1\n\n{MARK}"),
-    ("fence-interrupted backtick does not shield HTML comment", "Visible `p1\n```\ncode\n```\n<!-- hidden -->\np2`", "Visible `p1\n```\ncode\n```\n\np2`"),
-    ("unclosed HTML comment drops tail with marker", "Visible <!-- hidden tail", f"Visible {MARK}"),
-    ("nested re-assembled unclosed comment drops tail with marker", "Visible <!<b>-- hidden tail", f"Visible {MARK}"),
-    ("64 KiB-truncated closed comment drops tail with marker", "Visible <!-- " + ("x" * 70000) + " -->", f"Visible {MARK}"),
-    ("block-start unterminated div drops tail with marker", "<div\nblock-body\n\nNormal", MARK),
-    ("space-preceded unterminated div drops tail with marker", "Visible <div\nblock-body\n\nNormal", f"Visible {MARK}"),
-    ("64 KiB-truncated closed tag drops tail with marker", 'Visible <div title="clipped-' + ("x" * 70000) + '"></div>', f"Visible {MARK}"),
-    ("space-preceded unterminated tag drops tail with marker", "Visible <tag attr value", f"Visible {MARK}"),
-    ("mid-line unspaced math preserved verbatim", "Check x<y in loop.\n\nMore text.", "Check x<y in loop.\n\nMore text."),
-    ("mid-line closed tag stripped", "x<custom>inner</custom>", "xinner"),
-    ("stray comment-closer tag reconstitution stripped", "ok<-->script>body</script>", "okbody"),
-    ("stray comment-closer comment reconstitution drops tail with marker", "ok<-->!-- hidden", f"ok {MARK}"),
-    ("backticked comment closer in Mermaid prose preserved verbatim", "Use `-->` in Mermaid", "Use `-->` in Mermaid"),
-    ("benign spaced comparison and single-dash arrow preserved verbatim", "if a < b and c > d: ok -> yes", "if a < b and c > d: ok -> yes"),
-    # Class 1: Single-line inline code spans (cross-line backticks never shield HTML)
-    ("cross-line backticks across HTML comment strip comment", "Visible `a\n<!-- note -->\nb` end", "Visible `a\n\nb` end"),
-    ("cross-line backticks across whitespace blank line strip comment", "Visible `a\n \n<!-- note -->\nb` end", "Visible `a\n \n\nb` end"),
-    ("cross-line backticks across ATX heading strip comment", "Visible `a\n# H <!-- note -->\nb` end", "Visible `a\n# H \nb` end"),
-    ("cross-line backticks across blockquote line strip comment", "Visible `a\n> <!-- note -->\nb` end", "Visible `a\n> \nb` end"),
-    ("cross-line backticks across list item strip comment", "Visible `a\n- <!-- note -->\nb` end", "Visible `a\n- \nb` end"),
-    ("cross-line backticks across Setext underline strip comment", "Visible `a\n---\n<!-- note -->\nb` end", "Visible `a\n---\n\nb` end"),
-    # Class 2: Line-start CommonMark 4.6 HTML blocks Types 1-7
-    ("Type 6 HTML block strips comment inside nested fence", "<div>\n```\n<!-- note -->\n```\n</div>", "\n```\n\n```\n"),
-    ("Type 6 HTML block strips comment inside inline backticks", "<div>`<!-- note -->`</div>", "``"),
-    ("Type 1 <pre> spans blank line and strips comment inside fence", "<pre>\n\n```\n<!-- note -->\n```\n</pre>", "\n\n```\n\n```\n"),
-    ("Type 2 closing line strips comment inside inline backticks", "<!-- x -->`<!-- note -->`", "``"),
-    ("top-level > line does not end Type 6 HTML block", "<div>\n>\n```\n<!-- note -->\n```\n</div>", "\n>\n```\n\n```\n"),
-    ("positive: <details> followed by blank line preserves fenced comment", "<details>\n<summary>Logs</summary>\n\n```\n<!-- keep -->\n```\n</details>", "\nLogs\n\n```\n<!-- keep -->\n```\n"),
-    # Class 3: Types 3/4/5 (PI / Declaration / CDATA) block and inline
-    ("Type 3 PI block strips inner fence and comment", "<?xml\n```\n<!-- note -->\n```\n?>", ""),
-    ("Type 4 declaration block strips inner comment", "<!DOCTYPE html\n```\n<!-- note -->\n```\n>", "\n```\n>"),
-    ("Type 5 CDATA block strips inner fence and comment", "<![CDATA[\n```\n<!-- note -->\n```\n]]>", ""),
-    ("inline closed PI stripped", "Visible <?pi x?> after", "Visible  after"),
-    ("inline unclosed PI drops tail with marker", "Visible <?pi unclosed", f"Visible {MARK}"),
-    ("inline closed CDATA stripped", "Visible <![CDATA[x]]> after", "Visible  after"),
-    ("inline unclosed CDATA drops tail with marker", "Visible <![CDATA[unclosed", f"Visible {MARK}"),
-    ("inline closed declaration stripped", "Visible <!ENTITY x> after", "Visible  after"),
-    ("inline unclosed declaration drops tail with marker", "Visible <!ENTITY unclosed", f"Visible {MARK}"),
-    # Class A: Container-prefixed CommonMark 4.6 HTML blocks
-    ("unordered list Type 6 HTML block strips comment inside fence", "- <div>\n  ```\n  <!-- note -->\n  ```\n  </div>", "- \n  ```\n  \n  ```\n  "),
-    ("ordered list Type 6 HTML block strips comment inside fence", "1. <div>\n   ```\n   <!-- note -->\n   ```\n   </div>", "1. \n   ```\n   \n   ```\n   "),
-    ("blockquote Type 6 HTML block strips inline-backtick comment", "> <div>`<!-- note -->`</div>", "> ``"),
-    ("blockquote Type 1 <pre> block strips inline-backtick comment", "> <pre>\n> `<!-- note -->`\n> </pre>", "> \n> ``\n> "),
-    ("deeper > > does not end bq_depth=1 Type 6 HTML block", "> <div>\n> >\n> `<!-- note -->`\n> </div>", "> \n> >\n> ``\n> "),
-    ("positive: unordered list <details> preserves fence after blank line", "- <details>\n  <summary>S</summary>\n\n  ```\n  <!-- keep -->\n  ```\n  </details>", "- \n  S\n\n  ```\n  <!-- keep -->\n  ```\n  "),
-    ("positive: blockquote <details> preserves code span after blank line", "> <details>\n> <summary>S</summary>\n>\n> `<!-- keep -->`\n> </details>", "> \n> S\n>\n> `<!-- keep -->`\n> "),
-    ("4-space ordered-list continuation Type 6 HTML block strips comment", "10. item\n    <div>`<!-- note -->`</div>", "10. item\n    ``"),
-    ("tab list-continuation Type 6 HTML block strips comment", "1.\titem\n\t<div>`<!-- note -->`</div>", "1.\titem\n\t``"),
-    ("4-space list-continuation Type 1 <pre> across blank line strips comment", "10. item\n    <pre>\n\n    `<!-- note -->`\n    </pre>", "10. item\n    \n\n    ``\n    "),
-    ("positive: 4-space list-continuation blockquote <details> preserves code after > blank line", "10. item\n    > <details>\n    > <summary>S</summary>\n    >\n    > `<!-- keep -->`\n    > </details>", "10. item\n    > \n    > S\n    >\n    > `<!-- keep -->`\n    > "),
-    # Class B: Quoted > inside inline HTML tag attributes
-    ("double-quoted > inside inline tag attribute strips tag and comment", 'foo <span title=">`<!-- note -->`">bar</span>', "foo bar"),
-    ("single-quoted > inside inline tag attribute strips tag and comment", "foo <span title='>`<!-- note -->`'>bar</span>", "foo bar"),
-    ("multiline quoted > inside inline tag attribute strips tag and comment", 'foo <span title=">\n`<!-- note -->`\n">bar</span>', "foo bar"),
-    ("64 KiB-truncated tag with quoted > drops tail with marker", 'Visible <div title="a > ' + ("x" * 70000) + '"></div>', f"Visible {MARK}"),
-    ("unspaced math x<y preserved while closed z<w>0 strips <w>", "Check x<y and z<w>0", "Check x<y and z0"),
-)
-for i in range(0, len(cases), 2):
-    pair = cases[i : i + 2]
-    rc, _, m = run_san(pair[0][1], pair[1][1] if len(pair) > 1 else "")
-    for (lbl, _, want), field in zip(pair, ("title", "body")):
-        got = m.get(field)
-        emit(f"fetch-pr-metadata.sh: {lbl}", rc == 0 and got == want, repr(want), f"rc={rc} got={got!r}")
+def run_fm(*, payload=None, mode="ok", repo="example-org/example-repo", pr="42", event_path=None):
+    for p in (dest_p, calls_p, args_p):
+        p.unlink(missing_ok=True)
+    if payload is not None:
+        json.dump(payload, open(meta_p, "w", encoding="utf-8"), ensure_ascii=True)
+    env = dict(os.environ, PATH=path_v, GH_TOKEN="dummy", REPO=repo, PR_NUMBER=pr, DEST=str(dest_p), GH_GQL_MODE=mode, GH_META_FILE=str(meta_p), GH_CALLS_LOG=str(calls_p), GH_ARGS_FILE=str(args_p))
+    if event_path is None:
+        env.pop("GITHUB_EVENT_PATH", None)
+    else:
+        env["GITHUB_EVENT_PATH"] = str(event_path)
+    proc = subprocess.run([bash, script], env=env, capture_output=True, text=True)
+    raw = dest_p.read_bytes() if dest_p.is_file() else b""
+    parsed = json.loads(raw.decode("utf-8", "strict")) if raw else {}
+    args = args_p.read_text("utf-8").splitlines() if args_p.is_file() else []
+    return proc.returncode, proc.stdout + proc.stderr, parsed, args, calls_p.is_file() and calls_p.stat().st_size > 0
 
-# 64 KiB adversarial performance tests (<5s each, direct helper invocation without git forks)
-rc, dt, m = run_san(("a`\n\n" * 15000) + "<!--x-->", "a" + ("`" * 30000) + "<!--x-->")
-leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
-emit("fetch-pr-metadata.sh perf: 30k unclosed inline backticks + 15k broken spans + comment finishes in <5s", rc == 0 and dt < 5.0 and not leaks and m.get("title") == ("a`\n\n" * 15000) and m.get("body") == "a" + ("`" * 30000), "rc=0 dt<5s no leaks", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
 
-rc, dt, m = run_san("<!--" * 8000, "-->" + ("<!--" * 8000))
-leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
-emit("fetch-pr-metadata.sh perf: 8k unclosed comments finish in <5s with marker and zero leaks", rc == 0 and dt < 5.0 and not leaks and m.get("title") == MARK and m.get("body") == f" {MARK}", f"rc=0 dt<5s {MARK}", f"rc={rc} dt={dt:.2f}s t={m.get('title')!r} b={m.get('body')!r}")
+def gql_pr(pr_obj, *, errors=None):
+    out = {"data": {"repository": {"pullRequest": pr_obj}}}
+    if errors is not None:
+        out["errors"] = errors
+    return out
 
-deep = ("<!" * 12) + ("x>" * 12) + ("<" * 12) + ("script>" * 12) + "if a < b and c > d: ok -> yes"
-rc, dt, m = run_san(deep, ("<" * 10000) + ("a>" * 10000))
-leaks = [k for k in ("<!--", "-->", "<script", "<a") if k in (m.get("title", "") + m.get("body", ""))]
-emit("fetch-pr-metadata.sh perf: 10k nested tags + >8-deep nesting finish in <5s with zero residual tags", rc == 0 and dt < 5.0 and not leaks and "if a" in m.get("title", "") and "ok" in m.get("title", ""), "rc=0 dt<5s no leaks", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
 
-rc, dt, m = run_san(("-" * 65535) + ">", ("-" * 65000) + "x-->")
-leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
-emit("fetch-pr-metadata.sh perf: 64 KiB dash flood finishes in <5s with zero stray closers", rc == 0 and dt < 5.0 and not leaks and m.get("title") == "" and m.get("body") == ("-" * 65000) + "x", "rc=0 dt<5s linear", f"rc={rc} dt={dt:.2f}s leaks={leaks!r} len_b={len(m.get('body',''))}")
+# 1 & 2: Happy path, gh api graphql CLI/query contract, invisible/surrogate stripping, visible code preservation
+invis = "\u200b\u200f\u202e\u034f\u180e\u115f\u1160\u3164\uffa0\ufe0f\U000e0100\U000e0041\x07\x00\x1f\udc00\ud800"
+code_body = "Summary \U0001f680\r\n\twhen count <max_retries\rCheck x<y -> fixes crash\u2028Map<String, Int> Borrow<str>\u2029Mention `<!--` and if a < b and c > d: ok -> yes"
+want_body = "Summary \U0001f680\n\twhen count <max_retries\nCheck x<y -> fixes crash\nMap<String, Int> Borrow<str>\nMention `<!--` and if a < b and c > d: ok -> yes"
+rc, log, m, args, called = run_fm(payload=gql_pr({"title": f"Fix {invis}parser \U0001f680", "bodyText": f"{code_body}{invis}", "author": {"login": f"octo{invis}cat"}, "changedFiles": 1, "additions": 2, "deletions": 3}))
+pairs = list(zip(args, args[1:]))
+q_arg = next((v[6:] for f, v in pairs if f == "-f" and v.startswith("query=")), "")
+emit("fetch-pr-metadata.sh: gh api graphql contract passes owner, name, number, queries bodyText, never queries standalone body", rc == 0 and called and args[:2] == ["api", "graphql"] and ("-f", "owner=example-org") in pairs and ("-f", "name=example-repo") in pairs and ("-F", "number=42") in pairs and "bodyText" in q_arg and re.search(r"\bbody\b", q_arg) is None, "api graphql + bodyText without body", f"rc={rc} args={args!r}")
+all_s = m.get("title", "") + m.get("body", "") + (m.get("author") or {}).get("login", "")
+leaks = [ch for ch in invis + "\r\u2028\u2029" if ch in all_s]
+emit("fetch-pr-metadata.sh: strips invisible/bidi/control/VS/surrogate chars, preserves emoji/newlines/angle-bracket code and counts", rc == 0 and not leaks and "::warning::" not in log and m == {"title": "Fix parser \U0001f680", "body": want_body, "author": {"login": "octocat"}, "changedFiles": 1, "additions": 2, "deletions": 3}, "clean strict UTF-8 + preserved code + counts (1,2,3)", f"rc={rc} leaks={leaks!r} m={m!r}")
 
-rc, dt, m = run_san(('x<a b=">"' * 5000) + ' c="' + ("a" * 10000) + ">", ("> " * 20000) + "<a " + ("<b " * 5000) + ">")
-leaks = [k for k in ("<a ", "<b ") if k in m.get("body", "")]
-emit("fetch-pr-metadata.sh perf: 64 KiB quoted-attr + container-prefix nested tags finish in <5s", rc == 0 and dt < 5.0 and not leaks and m.get("body") == ("> " * 20000) + MARK, "rc=0 dt<5s linear", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
+# 3 & 4: Never reads raw body; GraphQL errors/failures fail closed (body=''); lazy author fallback; opt_int strictness
+want_fb = {"title": "Env title\nok", "body": "", "author": {"login": "fallback-author"}, "changedFiles": None, "additions": None, "deletions": None}
+rc, log, m, _, _ = run_fm(payload=gql_pr({"title": "Empty rendered", "bodyText": "", "body": "raw unsanitized", "author": {"login": "octocat"}, "changedFiles": 3, "additions": 5, "deletions": 1}))
+emit("fetch-pr-metadata.sh: empty bodyText stays empty and never reads raw body field", rc == 0 and "::warning::" not in log and m == {"title": "Empty rendered", "body": "", "author": {"login": "octocat"}, "changedFiles": 3, "additions": 5, "deletions": 1}, "body='' with counts kept", f"rc={rc} m={m!r}")
+for lbl, mode, pl in (
+    ("missing bodyText with raw body present", "ok", gql_pr({"title": "T", "body": "raw unsanitized", "author": {"login": "octocat"}, "changedFiles": 1})),
+    ("null bodyText with raw body present", "ok", gql_pr({"title": "T", "bodyText": None, "body": "raw unsanitized", "author": {"login": "octocat"}, "changedFiles": 1})),
+    ("gh api graphql exit 1", "fail", None),
+    ("invalid JSON response", "invalid", None),
+    ("GraphQL errors array alongside partial data", "ok", gql_pr({"title": "P", "bodyText": "Partial body", "author": {"login": "octocat"}, "changedFiles": 1, "additions": 2, "deletions": 3}, errors=[{"message": "rate limit"}])),
+    ("pullRequest null response", "ok", gql_pr(None)),
+):
+    rc, log, m, _, _ = run_fm(payload=pl, mode=mode, event_path=ev_p)
+    emit(f"fetch-pr-metadata.sh: {lbl} warns and falls back fail-closed with empty body", rc == 0 and "::warning::" in log and m == want_fb, "warn + fail-closed fallback (body='')", f"rc={rc} warn={'::warning::' in log} m={m!r}")
+
+rc, log, m, _, _ = run_fm(payload=gql_pr({"title": "Null author", "bodyText": "Rendered ok", "author": None, "changedFiles": 2, "additions": 4, "deletions": 1}), event_path=ev_p)
+emit("fetch-pr-metadata.sh: author null falls back lazily to GITHUB_EVENT_PATH login while keeping bodyText and counts", rc == 0 and "::warning::" not in log and m == {"title": "Null author", "body": "Rendered ok", "author": {"login": "fallback-author"}, "changedFiles": 2, "additions": 4, "deletions": 1}, "fallback-author + Rendered ok + counts (2,4,1)", f"rc={rc} m={m!r}")
+rc, log, m, _, _ = run_fm(payload=gql_pr({"title": "Bad counts", "bodyText": "Body", "author": {"login": "octocat"}, "changedFiles": True, "additions": False, "deletions": "3"}))
+emit("fetch-pr-metadata.sh: opt_int rejects bool and string counts to null", rc == 0 and "::warning::" not in log and (m.get("changedFiles"), m.get("additions"), m.get("deletions")) == (None, None, None), "(None, None, None)", f"rc={rc} m={m!r}")
+
+# 5: Strict REPO and PR_NUMBER validation never invokes gh and fails closed
+for lbl, repo_v, pr_v in (
+    ("REPO ../x", "../x", "42"), ("REPO x/..", "x/..", "42"), ("REPO ./x", "./x", "42"), ("REPO x/.", "x/.", "42"),
+    ("REPO a/b/c", "a/b/c", "42"), ("REPO noslash", "noslash", "42"), ("REPO empty", "", "42"),
+    ("PR_NUMBER 0", "example-org/example-repo", "0"), ("PR_NUMBER -1", "example-org/example-repo", "-1"),
+    ("PR_NUMBER 01", "example-org/example-repo", "01"), ("PR_NUMBER abc", "example-org/example-repo", "abc"), ("PR_NUMBER empty", "example-org/example-repo", ""),
+):
+    rc, log, m, _, called = run_fm(repo=repo_v, pr=pr_v, event_path=ev_p)
+    emit(f"fetch-pr-metadata.sh: invalid {lbl} skips gh, warns, and fails closed", rc == 0 and not called and "::warning::" in log and m == want_fb, "gh not called + warn + fail-closed fallback", f"rc={rc} called={called} warn={'::warning::' in log} m={m!r}")
+
+# 6: 65536-char cap, >131 KiB UTF-8 lazy event fallback (no E2BIG), unset/missing GITHUB_EVENT_PATH
+rc, log, m, _, _ = run_fm(payload=gql_pr({"title": "Long bodyText", "bodyText": ("\u6f22" * 50000) + ("a" * 20000), "author": {"login": "octocat"}, "changedFiles": 1, "additions": 1, "deletions": 0}))
+emit("fetch-pr-metadata.sh: 70000-char GraphQL bodyText is capped cleanly at 65536 chars", rc == 0 and len(m.get("body", "")) == 65536 and m.get("body") == ("\u6f22" * 50000) + ("a" * 15536), "len=65536 exact prefix", f"rc={rc} len={len(m.get('body', ''))}")
+rc, log, m, _, _ = run_fm(mode="fail", event_path=ev_large_p)
+emit("fetch-pr-metadata.sh: >131 KiB UTF-8 GITHUB_EVENT_PATH fallback avoids E2BIG, caps title at 65536, omits body", rc == 0 and "::warning::" in log and m.get("title") == ("\u6f22" * 50000) + ("a" * 15535) and m.get("body") == "" and (m.get("author") or {}).get("login") == "utf8-author" and m.get("changedFiles") is None, "capped title + body='' + utf8-author", f"rc={rc} len_t={len(m.get('title', ''))} body={m.get('body')!r}")
+want_empty = {"title": "", "body": "", "author": {"login": ""}, "changedFiles": None, "additions": None, "deletions": None}
+for ev_lbl, ev_arg in (("unset", None), ("missing", wd / "no-such-event.json")):
+    rc, log, m, _, _ = run_fm(mode="fail", event_path=ev_arg)
+    emit(f"fetch-pr-metadata.sh: {ev_lbl} GITHUB_EVENT_PATH fallback yields clean empty strings", rc == 0 and "::warning::" in log and m == want_empty, "clean empty metadata", f"rc={rc} m={m!r}")
 PY
 while IFS=$'\t' read -r verdict name exp act; do
   if [ "$verdict" = "PASS" ]; then ok "$name"; else bad "$name" "$exp" "$act"; fi
-done < "$WORKDIR/sanitize.tsv"
+done < "$WORKDIR/fetch-meta.tsv"
 
 # 5B: Real extracted Check Test Requirements (verifying exit code + GITHUB_OUTPUT failed=true)
 CT_LOG="$WORKDIR/ct.log"; CT_OUT="$WORKDIR/ct-gh-out"
