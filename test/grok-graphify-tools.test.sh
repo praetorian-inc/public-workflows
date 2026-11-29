@@ -57,29 +57,34 @@ else
   bad "neutralize planted graphify-out" "step missing"
 fi
 
-# shellcheck disable=SC2016  # literal workflow text, not an expansion
-if grep -F -q 'graphifyy[mcp]==${GRAPHIFY_VERSION}' "$WF" && grep -E -q 'GRAPHIFY_VERSION: "0\.8\.35"' "$WF"; then
-  ok "pinned graphifyy[mcp] install"
-else
-  bad "pinned graphifyy[mcp] install" "no graphifyy[mcp]==0.8.35 pin"
-fi
+INSTALLER="$REPO_ROOT/.github/actions/stage-review-skills/install-graphify-mcp.sh"
 
-if grep -E -q 'MCP_VERSION: "[0-9]+\.[0-9]+\.[0-9]+"' "$WF" && grep -F -q -- '--constraint=' "$WF"; then
-  ok "mcp is pinned exactly via a pip constraint"
-else
-  bad "mcp is pinned exactly via a pip constraint" "no MCP_VERSION pin or --constraint"
-fi
-
+# Shared installer is invoked from the trusted _pw checkout before it is removed,
+# with a fail-open rm -rf graphify-out fallback if checkout failed.
 if awk '
-  /Install graphify MCP server \(pinned, fail-open\)/ { in_step=1 }
-  in_step && /name: Build review context/ { exit }
-  in_step && /graphify MCP server install failed/ { saw_warn=1 }
-  in_step && saw_warn && /rm -rf graphify-out/ { found=1 }
-  END { exit(found ? 0 : 1) }
+  /- name: Install graphify MCP server \(pinned, fail-open\)/ { in_step=1; step=NR; next }
+  /- name: Remove stage-script checkout/ { remove=NR; in_step=0 }
+  in_step && /- name: / { in_step=0 }
+  in_step && /_pw\/\.github\/actions\/stage-review-skills\/install-graphify-mcp\.sh/ { saw_script=1 }
+  in_step && /CHECKOUT_OK/ { saw_ok=1 }
+  in_step && /rm -rf graphify-out/ { saw_rm=1 }
+  END { exit(step && remove && step < remove && saw_script && saw_ok && saw_rm ? 0 : 1) }
 ' "$WF"; then
-  ok "install-failure removes graphify-out"
+  ok "installs graphify MCP server via shared _pw installer (fail-open)"
 else
-  bad "install-failure removes graphify-out" "else branch has warning but no rm -rf graphify-out"
+  bad "installs graphify MCP server via shared _pw installer (fail-open)" "missing shared install-graphify-mcp.sh step, CHECKOUT_OK guard, or rm -rf graphify-out before Remove stage-script checkout"
+fi
+
+# shellcheck disable=SC2016  # literal installer text, not an expansion
+if [ -f "$INSTALLER" ] &&
+   grep -F -q 'graphifyy[mcp]==${GRAPHIFY_VERSION}' "$INSTALLER" &&
+   grep -F -q 'GRAPHIFY_VERSION="${GRAPHIFY_VERSION:-0.8.35}"' "$INSTALLER" &&
+   grep -E -q 'MCP_VERSION="\$\{MCP_VERSION:-[0-9]+\.[0-9]+\.[0-9]+\}"' "$INSTALLER" &&
+   grep -F -q -- '--constraint=' "$INSTALLER" &&
+   grep -F -q 'rm -rf graphify-out' "$INSTALLER"; then
+  ok "shared installer pins graphifyy[mcp] and mcp via constraint and fails open"
+else
+  bad "shared installer pins graphifyy[mcp] and mcp via constraint and fails open" "shared installer missing expected version pins, --constraint, or rm -rf graphify-out"
 fi
 
 if grep -F -q -- '--deny Write' "$WF" && grep -F -q -- '--deny Edit' "$WF"; then
@@ -193,7 +198,7 @@ fi
 # shellcheck disable=SC2016  # literal workflow text, not an expansion
 if printf '%s\n' "$run_step" | grep -F -q 'python3 -I - "${GROK_HOME}/config.toml"' &&
    printf '%s\n' "$run_step" | grep -F -q 'py, "-I", "-m", "graphify.serve"' &&
-   grep -F -q '"$py" -I -c '\''import importlib.metadata' "$WF"; then
+   grep -F -q '"$py" -I -c '\''import importlib.metadata' "$INSTALLER"; then
   ok "workspace python runs isolated (-I): config writer, server, install check"
 else
   bad "workspace python runs isolated (-I): config writer, server, install check" "a python invocation in the PR workspace lacks -I"

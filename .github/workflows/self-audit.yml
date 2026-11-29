@@ -22,6 +22,9 @@ on:
       - 'test/claude-turns.test.sh'
       - 'test/grok-cli-pin.test.sh'
       - 'test/grok-graphify-tools.test.sh'
+      - 'test/install-graphify-mcp.test.sh'
+      - 'test/codex-graphify-tools.test.sh'
+      - 'test/claude-graphify-tools.test.sh'
       - 'test/no-pr-graph-overlay.test.sh'
       - 'test/check-grok-skill-trace.test.sh'
       - 'test/check-graphify-use.test.sh'
@@ -45,6 +48,9 @@ on:
       - 'test/claude-turns.test.sh'
       - 'test/grok-cli-pin.test.sh'
       - 'test/grok-graphify-tools.test.sh'
+      - 'test/install-graphify-mcp.test.sh'
+      - 'test/codex-graphify-tools.test.sh'
+      - 'test/claude-graphify-tools.test.sh'
       - 'test/no-pr-graph-overlay.test.sh'
       - 'test/check-grok-skill-trace.test.sh'
       - 'test/check-graphify-use.test.sh'
@@ -111,6 +117,15 @@ jobs:
 
       - name: Unit-test Grok graphify tool allowlist (ENG-8335)
         run: bash test/grok-graphify-tools.test.sh
+
+      - name: Unit-test shared graphify MCP installer (LAB-8389)
+        run: bash test/install-graphify-mcp.test.sh
+
+      - name: Unit-test Codex graphify MCP config (LAB-8389)
+        run: bash test/codex-graphify-tools.test.sh
+
+      - name: Unit-test Claude graphify MCP config (LAB-8389)
+        run: bash test/claude-graphify-tools.test.sh
 
       - name: Unit-test no PR graph overlay
         run: bash test/no-pr-graph-overlay.test.sh

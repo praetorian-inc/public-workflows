@@ -283,37 +283,6 @@ jobs:
           name: review-graph
           path: graphify-out
 
-      # Grok reaches the graph through graphify's own stdio MCP server, not the
-      # CLI: --deny Bash stays, and deny beats allow, so a Bash(graphify ...)
-      # allow could never fire. mcp is pinned exactly with a pip constraint
-      # because graphifyy[mcp] leaves it unbounded and mcp 2.x breaks
-      # graphify.serve 0.8.35. The venv python goes to a step output, not PATH.
-      - name: Install graphify MCP server (pinned, fail-open)
-        id: graphify-mcp
-        if: needs.fetch-graph.result == 'success' && needs.fetch-graph.outputs.present == 'true'
-        env:
-          # Lockstep with graphify-graph.yml's graphify-version default.
-          GRAPHIFY_VERSION: "0.8.35"
-          MCP_VERSION: "1.30.0"
-        run: |
-          set -euo pipefail
-          constraints="$RUNNER_TEMP/graphify-constraints.txt"
-          printf 'mcp==%s\n' "$MCP_VERSION" > "$constraints"
-          py=""
-          if pipx install "graphifyy[mcp]==${GRAPHIFY_VERSION}" --pip-args="--constraint=${constraints}"; then
-            py="$(pipx environment --value PIPX_LOCAL_VENVS 2>/dev/null)/graphifyy/bin/python" || py=""
-            if [ -z "$py" ] || [ ! -x "$py" ] || ! "$py" -I -c 'import importlib.metadata as m, sys; from mcp.server import Server; from mcp.server.stdio import stdio_server; from mcp.types import AnyUrl; import graphify.serve; sys.exit(0 if m.version("mcp") == sys.argv[1] else 1)' "$MCP_VERSION"; then
-              py=""
-            fi
-          fi
-          if [ -n "$py" ]; then
-            echo "python=$py" >> "$GITHUB_OUTPUT"
-            echo "graphify MCP server installed (graphifyy[mcp]==${GRAPHIFY_VERSION}, mcp==${MCP_VERSION})"
-          else
-            echo "::warning::graphify MCP server install failed — review continues; graph queries will not run"
-            rm -rf graphify-out
-          fi
-
       - name: Build review context (PR diff + changed files)
         id: context
         env:
@@ -433,6 +402,25 @@ jobs:
           else
             echo "::warning::stage script checkout failed; reviewing without curated skills"
             echo "staged=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Grok reaches the graph through graphify's own stdio MCP server, not the
+      # CLI: --deny Bash stays, and deny beats allow, so a Bash(graphify ...)
+      # allow could never fire. Shared pinned installer (graphifyy[mcp] + mcp
+      # constraint + isolated import check); venv python goes to outputs.python.
+      - name: Install graphify MCP server (pinned, fail-open)
+        id: graphify-mcp
+        if: needs.fetch-graph.result == 'success' && needs.fetch-graph.outputs.present == 'true' && steps.context.outputs.empty_scope != 'true'
+        env:
+          CHECKOUT_OK: ${{ steps.checkout-pw.outcome }}
+        run: |
+          set -euo pipefail
+          script=_pw/.github/actions/stage-review-skills/install-graphify-mcp.sh
+          if [ "${CHECKOUT_OK:-}" = "success" ] && [ -f "$script" ]; then
+            bash "$script"
+          else
+            echo "::warning::graphify MCP installer checkout failed — review continues; graph queries will not run"
+            rm -rf graphify-out
           fi
 
       # Its own step so a partial checkout is removed even when checkout-pw

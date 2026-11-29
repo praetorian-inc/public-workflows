@@ -112,10 +112,10 @@ fi
 DENY="$(awk '/ci-review-deny.toml/,/^[[:space:]]*EOF$/' "$WF")"
 if printf '%s\n' "$DENY" | grep -F -q 'decision = "deny"' \
   && printf '%s\n' "$DENY" | grep -F -q 'write_file' \
-  && ! printf '%s\n' "$DENY" | grep -F -q 'run_shell_command'; then
-  ok "deny policy lists write/web not shell"
+  && printf '%s\n' "$DENY" | grep -F -q 'run_shell_command'; then
+  ok "deny policy denies shell, write, and web tools"
 else
-  bad "deny policy lists write/web not shell" "deny=$DENY"
+  bad "deny policy denies shell, write, and web tools" "deny=$DENY"
 fi
 
 if grep -F -q 'id: purged' "$WF"; then

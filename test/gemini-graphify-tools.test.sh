@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 #
-# Contract checks for the Gemini reviewer graphify shell allowlist (ENG-7654).
-# Greps gemini-code.yml — no network, no Gemini CLI.
+# Contract checks for the Gemini reviewer graphify MCP tool surface
+# (ENG-7654 / LAB-8389). Greps gemini-code.yml and executes extracted
+# shell/Python blocks locally — no network, no Gemini CLI.
 #
 set -uo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WF="$REPO_ROOT/.github/workflows/gemini-code.yml"
+INSTALLER="$REPO_ROOT/.github/actions/stage-review-skills/install-graphify-mcp.sh"
 
 PASS=0
 FAIL=0
@@ -28,20 +30,12 @@ else
   ok "tools.core present"
 fi
 
-for prefix in "graphify query" "graphify explain" "graphify path"; do
-  needle="run_shell_command(${prefix})"
-  if grep -F -q "$needle" <<<"$CORE"; then
-    ok "core lists $needle"
-  else
-    bad "core lists $needle" "core=$CORE"
-  fi
-done
-
-# Bare wildcard must not appear inside the core array.
-if grep -E -q '"run_shell_command"' <<<"$CORE"; then
-  bad "core has no bare run_shell_command" "core=$CORE"
+# Zero shell access: run_shell_command must not appear in tools.core at all
+# (neither bare nor prefix-restricted).
+if grep -F -q 'run_shell_command' <<<"$CORE"; then
+  bad "core has no run_shell_command" "core=$CORE"
 else
-  ok "core has no bare run_shell_command"
+  ok "core has no run_shell_command"
 fi
 
 if grep -q 'grep_search' <<<"$CORE"; then
@@ -52,9 +46,9 @@ fi
 
 EXCLUDE="$(grep -oE '"exclude": \[[^]]+\]' "$WF" | head -1 || true)"
 if grep -E -q '"run_shell_command"' <<<"$EXCLUDE"; then
-  bad "exclude has no run_shell_command wildcard" "exclude=$EXCLUDE"
+  ok "exclude blocks run_shell_command"
 else
-  ok "exclude has no run_shell_command wildcard"
+  bad "exclude blocks run_shell_command" "exclude=$EXCLUDE"
 fi
 
 if grep -q 'job: fetch-graph' "$WF" || grep -q '^  fetch-graph:' "$WF"; then
@@ -69,24 +63,46 @@ else
   bad "neutralize planted graphify-out" "step missing"
 fi
 
-if grep -q 'graphifyy==' "$WF"; then
-  ok "pinned graphifyy install"
+if grep -F -q '.mcp.json' "$WF"; then
+  ok "purge removes PR-supplied .mcp.json"
 else
-  bad "pinned graphifyy install" "no graphifyy== pin"
+  bad "purge removes PR-supplied .mcp.json" "missing .mcp.json in purge"
 fi
 
-# Gemini redacts env vars from run_shell_command children unless allowed; the
-# query log only reaches graphify when both GRAPHIFY_QUERY_LOG vars pass.
-ALLOWED="$(grep -oE '"environmentVariableRedaction": \{ "allowed": \[[^]]*\]' "$WF" | head -1 || true)"
-for var in GRAPHIFY_QUERY_LOG GRAPHIFY_QUERY_LOG_ENABLE; do
-  if grep -F -q "\"$var\"" <<<"$ALLOWED"; then
-    ok "redaction allowlist passes $var"
-  else
-    bad "redaction allowlist passes $var" "allowed=$ALLOWED"
-  fi
-done
+# Shared MCP installer runs from trusted _pw checkout before Remove stage-script checkout.
+if awk '
+  /- name: Install graphify MCP server \(pinned, fail-open\)/ { in_step=1; step=NR; next }
+  /- name: Remove stage-script checkout/ { remove=NR; in_step=0 }
+  in_step && /- name: / { in_step=0 }
+  in_step && /_pw\/\.github\/actions\/stage-review-skills\/install-graphify-mcp\.sh/ { saw_script=1 }
+  in_step && /CHECKOUT_OK/ { saw_ok=1 }
+  in_step && /rm -rf graphify-out/ { saw_rm=1 }
+  END { exit(step && remove && step < remove && saw_script && saw_ok && saw_rm ? 0 : 1) }
+' "$WF"; then
+  ok "installs graphify MCP server via shared _pw installer (fail-open)"
+else
+  bad "installs graphify MCP server via shared _pw installer (fail-open)" "missing shared installer wiring or rm -rf graphify-out before Remove stage-script checkout"
+fi
+
+if grep -F -q 'environmentVariableRedaction' "$WF"; then
+  bad "shell env redaction allowlist removed" "environmentVariableRedaction still present in $WF"
+else
+  ok "shell env redaction allowlist removed"
+fi
 
 run_step="$(awk '/- name: Run Gemini PR Review/ { on=1; print; next } on && /- name: / { exit } on { print }' "$WF")"
+# shellcheck disable=SC2016  # literal installer text
+if grep -F -q 'python3 -I - .gemini/settings.json' <<<"$run_step" &&
+   grep -F -q '"command": "/usr/bin/env"' <<<"$run_step" &&
+   grep -F -q '"-i",' <<<"$run_step" &&
+   grep -F -q '"graphify.serve"' <<<"$run_step" &&
+   grep -F -q '"-I",' <<<"$run_step" &&
+   grep -F -q '"$py" -I -c '\''import importlib.metadata' "$INSTALLER"; then
+  ok "graphify MCP server uses /usr/bin/env -i and python -I isolation"
+else
+  bad "graphify MCP server uses /usr/bin/env -i and python -I isolation" "missing env -i or python -I isolation"
+fi
+
 if grep -F -q 'FORMAT=querylog' <<<"$run_step" &&
    grep -F -q '[ -s graphify-out/graph.json ]' <<<"$run_step"; then
   ok "querylog gate runs when the graph is present"
@@ -112,11 +128,11 @@ else
 fi
 
 # shellcheck disable=SC2016  # literal workflow text, not an expansion
-if grep -F -q 'Your FIRST tool call must be a `graphify query`' <<<"$run_step" &&
+if grep -F -q 'Your FIRST tool call must be the graphify MCP tool `query_graph`' <<<"$run_step" &&
    ! grep -F -q 'You must run at least one graphify query before findings.' <<<"$run_step"; then
-  ok "prompt requires graphify as the first tool call when warranted"
+  ok "prompt requires query_graph as the first tool call when warranted"
 else
-  bad "prompt requires graphify as the first tool call when warranted" "GRAPHIFY FIRST block missing or old must-run sentence still present"
+  bad "prompt requires query_graph as the first tool call when warranted" "GRAPHIFY FIRST block missing or old must-run sentence still present"
 fi
 
 # Run the workflow's own GRAPHIFY FIRST block (dedented out of the YAML run
@@ -136,7 +152,7 @@ listed_out="$(graphify_required=true GRAPHED="$GF_TMP/listed.txt" bash -euo pipe
 none_out="$(graphify_required=true GRAPHED="$GF_TMP/none.txt" bash -euo pipefail "$GF_TMP/block.sh" 2>&1 | tr -s ' \n' '  ')"
 
 # shellcheck disable=SC2016  # literal prompt text, not an expansion
-if grep -F -q 'a `graphify query` about a symbol in one of the changed files listed below' <<<"$listed_out" &&
+if grep -F -q 'the graphify MCP tool `query_graph` about a symbol in one of the changed files listed below' <<<"$listed_out" &&
    grep -F -q -- '- pkg/a.go' <<<"$listed_out"; then
   ok "listed branch asks for a symbol in a listed graphed file"
 else
@@ -144,16 +160,16 @@ else
 fi
 
 # With no graphed file listed, Gemini cannot name a symbol before reading the
-# diff, so any graphify query about the existing code must satisfy the gate.
+# diff, so any query_graph call about the existing code must satisfy the gate.
 # shellcheck disable=SC2016  # literal prompt text, not an expansion
-if grep -F -q 'any `graphify query` about the existing code satisfies this' <<<"$none_out" &&
-   grep -F -q 'Your FIRST tool call must be a `graphify query`' <<<"$none_out" &&
+if grep -F -q 'any `query_graph` call about the existing code satisfies this' <<<"$none_out" &&
+   grep -F -q 'Your FIRST tool call must be the graphify MCP tool `query_graph`' <<<"$none_out" &&
    ! grep -F -q 'listed below' <<<"$none_out" &&
    ! grep -F -q 'a symbol the new code calls' <<<"$none_out" &&
    ! grep -E -i -q 'overrides?|ignore (any|all )?other' <<<"$none_out"; then
-  ok "none-listed branch accepts any graphify query about the existing code"
+  ok "none-listed branch accepts any query_graph call about the existing code"
 else
-  bad "none-listed branch accepts any graphify query about the existing code" "got: $none_out"
+  bad "none-listed branch accepts any query_graph call about the existing code" "got: $none_out"
 fi
 
 # Added paths are PR-chosen text; the prompt block never prints them. Run
@@ -197,7 +213,7 @@ allunsafe_out="$(graphify_required=true GRAPHED="$GF_TMP/allunsafe.txt" bash -eu
 if ! grep -F -q 'c4n4ry' <<<"$allunsafe_out" &&
    ! grep -F -q 'listed below' <<<"$allunsafe_out" &&
    grep -F -q 'changes graphed code or adds a code file' <<<"$allunsafe_out" &&
-   grep -F -q 'any `graphify query` about the existing code satisfies this' <<<"$allunsafe_out"; then
+   grep -F -q 'any `query_graph` call about the existing code satisfies this' <<<"$allunsafe_out"; then
   ok "no path-safe graphed name falls back to the unlisted branch"
 else
   bad "no path-safe graphed name falls back to the unlisted branch" "got: $allunsafe_out"
@@ -212,7 +228,7 @@ fi
 # Override phrasing reads as prompt injection to other reviewers, so the
 # default prompt orders graphify before the diff in place instead.
 if ! grep -E -i -q 'overrides? any other instruction|ignore (any|all )?other instructions' "$WF" &&
-   tr -s ' \n' '  ' < "$WF" | grep -F -q 'when the instructions above say GRAPHIFY FIRST, run that graphify query before reading the diff'; then
+   tr -s ' \n' '  ' < "$WF" | grep -F -q 'when the instructions above say GRAPHIFY FIRST, run that query_graph call before reading the diff'; then
   ok "default prompt orders graphify first without override phrasing"
 else
   bad "default prompt orders graphify first without override phrasing" "override phrasing present, or default prompt lacks the GRAPHIFY FIRST ordering"
@@ -286,18 +302,50 @@ else
   bad "failure notice names the graphify reason" "notice lacks the graphify not used / gate could not evaluate texts"
 fi
 
-# Install-failure path must drop the restored graph so the prompt cannot
-# send the agent at a missing binary (ENG-7654 / CodeRabbit).
-if awk '
-  /Install graphify CLI \(pinned, fail-open\)/ { in_step=1 }
-  in_step && /name: Build review context/ { exit }
-  in_step && /graphify CLI install failed/ { saw_warn=1 }
-  in_step && saw_warn && /rm -rf graphify-out/ { found=1 }
-  END { exit(found ? 0 : 1) }
-' "$WF"; then
-  ok "install-failure removes graphify-out"
+# Execute the real extracted Python settings injector against the real
+# settings.json heredoc and verify mcpServers.graphify structure & tool lists.
+awk -v start="cat > .gemini/settings.json <<'SETTINGS_EOF'" '
+  index($0, start) { on = 1; next }
+  on && /^[[:space:]]*SETTINGS_EOF$/ { exit }
+  on { print }
+' "$WF" > "$DT/settings.json"
+printf '%s\n' "$run_step" | awk '
+  /python3 -I - \.gemini\/settings\.json/ { on = 1; next }
+  on && /^[[:space:]]*PY$/ { exit }
+  on { sub(/^          /, ""); print }
+' > "$DT/inject.py"
+if HOME=/tmp/fakehome GRAPHIFY_QUERY_LOG=/tmp/q.jsonl python3 -I "$DT/inject.py" "$DT/settings.json" /opt/venv/bin/python /ws/graphify-out/graph.json &&
+   python3 -I - "$DT/settings.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1], encoding="utf-8"))
+g = s["mcpServers"]["graphify"]
+assert g["command"] == "/usr/bin/env", g
+assert g["args"] == [
+    "-i",
+    "PATH=/usr/bin:/bin",
+    "HOME=/tmp/fakehome",
+    "GRAPHIFY_QUERY_LOG=/tmp/q.jsonl",
+    "GRAPHIFY_QUERY_LOG_ENABLE=1",
+    "/opt/venv/bin/python",
+    "-I",
+    "-m",
+    "graphify.serve",
+    "/ws/graphify-out/graph.json",
+], g["args"]
+assert g["trust"] is True
+assert g["timeout"] == 60000
+assert g["includeTools"] == [
+    "query_graph", "get_node", "get_neighbors", "get_community",
+    "god_nodes", "graph_stats", "shortest_path",
+]
+assert g["excludeTools"] == ["list_prs", "get_pr_impact", "triage_prs"]
+assert "run_shell_command" not in s["tools"]["core"]
+assert "run_shell_command" in s["tools"]["exclude"]
+PY
+then
+  ok "extracted settings injector produces valid mcpServers.graphify JSON"
 else
-  bad "install-failure removes graphify-out" "else branch has warning but no rm -rf graphify-out"
+  bad "extracted settings injector produces valid mcpServers.graphify JSON" "generated settings.json failed validation"
 fi
 
 echo
