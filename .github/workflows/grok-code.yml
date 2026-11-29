@@ -388,19 +388,6 @@ jobs:
             echo "${delim}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Compute session turn cap
-        id: turns
-        run: |
-          set -euo pipefail
-          n=0
-          if [ "${{ steps.context.outputs.empty_scope }}" != "true" ] && [ -f .grok-review/changed-files.txt ]; then
-            n=$(grep -c . .grok-review/changed-files.txt || true)
-          fi
-          t=$((50 + n * 3))
-          if [ "${t}" -gt 80 ]; then t=80; fi
-          echo "n=${t}" >> "${GITHUB_OUTPUT}"
-          echo "Turn cap ${t} for ${n} changed file(s)"
-
       # Curated review skills, read by Grok from `.agents/skills/<id>/SKILL.md` (listed in the prompt).
       # The allowlist is vendored in this repo next to the stage script and edited there.
       # No token, no fetch, no App secrets. Skill bodies will be in a
@@ -521,7 +508,6 @@ jobs:
         env:
           XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
           MODEL: ${{ inputs.model }}
-          MAX_TURNS: ${{ steps.turns.outputs.n }}
           CALLER_PROMPT: ${{ inputs.prompt }}
           SKILL_NAMES: ${{ steps.stage-skills.outputs.staged == 'true' && steps.stage-skills.outputs.invocations || '' }}
           STAGED: ${{ steps.stage-skills.outputs.staged }}
@@ -594,11 +580,12 @@ jobs:
           # ENG-8651: fail closed before post-feedback if a staged SKILL.md was not read.
           TRACE="${RUNNER_TEMP}/grok-trace.jsonl"
           rm -f -- "$GRAPHIFY_QUERY_LOG"
+          # Flat 100 turns on every review. Job timeout-minutes: 15 is the wall clock.
           grok \
             --prompt-file "$PROMPT_FILE" \
             --output-format streaming-json \
             --model "$MODEL" \
-            --max-turns "$MAX_TURNS" \
+            --max-turns 100 \
             --permission-mode dontAsk \
             --sandbox off \
             --no-auto-update \
