@@ -11,8 +11,9 @@
 #   2. Behavioral tests on .github/actions/stage-review-skills/extract-claude-review.sh.
 #   3. Behavioral tests on .github/actions/stage-review-skills/log-claude-denials.sh.
 #   4. Behavioral tests on the real extracted "Post PR review" JS block.
-#   5. Behavioral tests on real extracted "Build review context", "Check Test
-#      Requirements", and "Extract and validate Claude review" steps.
+#   5. Behavioral tests on extracted "Build review context" / "Fetch and
+#      sanitize PR metadata", direct fetch-pr-metadata.sh sanitizer tests,
+#      "Check Test Requirements", and "Extract and validate Claude review".
 #
 # Requires: bash (3.2+), python3 with PyYAML, node, git, openssl.
 # Usage: bash test/claude-direct-review.test.sh
@@ -24,6 +25,7 @@ WORKFLOW="${CLAUDE_WORKFLOW:-$REPO_ROOT/.github/workflows/claude-code.yml}"
 EXTRACT_SCRIPT="$REPO_ROOT/.github/actions/stage-review-skills/extract-claude-review.sh"
 CLASSIFY_SCRIPT="$REPO_ROOT/.github/actions/stage-review-skills/classify-claude-failure.sh"
 DENIALS_SCRIPT="$REPO_ROOT/.github/actions/stage-review-skills/log-claude-denials.sh"
+FETCH_META_SCRIPT="$REPO_ROOT/.github/actions/stage-review-skills/fetch-pr-metadata.sh"
 
 WORKDIR="$(mktemp -d)" || { echo "ERROR: mktemp failed" >&2; exit 1; }
 cleanup() { chmod -R u+rwX -- "$WORKDIR" 2>/dev/null || true; rm -rf -- "$WORKDIR"; }
@@ -150,16 +152,39 @@ for lbl, expr, ctx_v in (
         raised = True
     check(f"workflow_contract.evaluate rejects {lbl} ({expr}) with ExprError", raised, "ExprError", "no error")
 
-# Build review context env omits PR_BODY/PR_TITLE/PR_AUTHOR (reads GITHUB_EVENT_PATH instead)
+# Build review context omits metadata/gh env & calls; Fetch and sanitize PR metadata sits inside _pw window
 ctx_step = find_step(review_steps, name="Build review context (PR diff + changed files)")
 ctx_env = (ctx_step or {}).get("env") or {}
+ctx_run = (ctx_step or {}).get("run") or ""
+forbid_ctx_env = {"PR_BODY", "PR_TITLE", "PR_AUTHOR", "GH_TOKEN", "REPO", "PR_NUMBER"}
 check(
-    "Build review context env omits PR_BODY/PR_TITLE/PR_AUTHOR and github.event.pull_request.body",
+    "Build review context omits PR metadata/gh env vars and does not call gh pr view",
     isinstance(ctx_step, dict)
-    and not ({"PR_BODY", "PR_TITLE", "PR_AUTHOR"} & set(ctx_env.keys()))
-    and "github.event.pull_request.body" not in yaml.safe_dump(ctx_env),
-    "absent",
-    sorted(ctx_env.keys()),
+    and not (forbid_ctx_env & set(ctx_env.keys()))
+    and "github.event.pull_request.body" not in yaml.safe_dump(ctx_env)
+    and "gh pr view" not in ctx_run,
+    "omitted + no gh pr view",
+    f"env={sorted(ctx_env.keys())} gh_pr_view={'gh pr view' in ctx_run}",
+)
+
+idx_pw = next((i for i, s in enumerate(review_steps) if s.get("name") == "Checkout stage script (same SHA as this reusable)"), -1)
+idx_fm = next((i for i, s in enumerate(review_steps) if s.get("name") == "Fetch and sanitize PR metadata"), -1)
+idx_rm = next((i for i, s in enumerate(review_steps) if s.get("name") == "Remove stage-script checkout"), -1)
+check("Fetch and sanitize PR metadata runs strictly inside _pw checkout window", 0 <= idx_pw < idx_fm < idx_rm, "idx_pw < idx_fm < idx_rm", (idx_pw, idx_fm, idx_rm))
+fm_step = review_steps[idx_fm] if idx_fm >= 0 else {}
+fm_env, fm_run = fm_step.get("env") or {}, fm_step.get("run") or ""
+fm_if = str(fm_step.get("if", ""))
+for lbl, ok_v, emp, want in (
+    ("non-empty scope", True, "", True),
+    ("empty_scope=true", True, "true", False),
+    ("prior step failed", False, "", False),
+):
+    check_if(f"Fetch and sanitize PR metadata if: {lbl}", fm_if, _ctx(ok=ok_v, steps={"context": {"outputs": {"empty_scope": emp}}}), want)
+check(
+    "Fetch and sanitize PR metadata wires CHECKOUT_OK, runs _pw fetch-pr-metadata.sh, and has empty fallback",
+    fm_env.get("CHECKOUT_OK") == "${{ steps.checkout-pw.outcome }}"
+    and "_pw/.github/actions/stage-review-skills/fetch-pr-metadata.sh" in fm_run
+    and '{"title":"","body":"","author":{"login":""},"changedFiles":null,"additions":null,"deletions":null}' in fm_run,
 )
 
 # Tokenized claude_args & inputs on every anthropics/claude-code-action step
@@ -187,7 +212,11 @@ for sid, st, expanded in action_entries:
     flags = flag_values(toks)
     sys_prompts = flags.get("append-system-prompt", [])
     check(f"{sid}: --append-system-prompt passed exactly once", toks.count("--append-system-prompt") == 1 and len(sys_prompts) == 1)
-    check(f"{sid}: --append-system-prompt carries DELIVERY guidance", len(sys_prompts) == 1 and "DELIVERY:" in sys_prompts[0])
+    deliv = sys_prompts[0].split("DELIVERY:", 1)[1].split("SCOPE:", 1)[0] if len(sys_prompts) == 1 and "DELIVERY:" in sys_prompts[0] else ""
+    check(
+        f"{sid}: --append-system-prompt DELIVERY names .claude-review/pr-metadata.json and forbids gh pr view/diff",
+        bool(deliv) and ".claude-review/pr-metadata.json" in deliv and "gh pr view" in deliv and "gh pr diff" in deliv,
+    )
     allowed = set(tool_list(flags.get("allowedTools", []) + flags.get("allowed-tools", [])))
     disallowed = set(tool_list(flags.get("disallowedTools", []) + flags.get("disallowed-tools", [])))
     bash_allow = sorted(t for t in allowed if t == "Bash" or t.startswith("Bash("))
@@ -358,6 +387,7 @@ if isinstance(denials_step, dict):
 extracted = {
     "post-pr-review.js": ((post_review or {}).get("with") or {}).get("script") or "",
     "build-context.sh": (find_step(review_steps, step_id="context") or {}).get("run") or "",
+    "fetch-meta-step.sh": (fm_step or {}).get("run") or "",
     "check-tests.sh": (check_tests or {}).get("run") or "",
     "extract-review.sh": (extract_step or {}).get("run") or "",
 }
@@ -371,14 +401,19 @@ while IFS=$'\t' read -r verdict name exp act; do
   if [ "$verdict" = "PASS" ]; then ok "$name"; else bad "$name" "$exp" "$act"; fi
 done < "$WORKDIR/static.tsv"
 
-section "Syntax checks on extracted workflow blocks"
-for sh_name in build-context.sh check-tests.sh extract-review.sh; do
+section "Syntax checks on extracted workflow blocks and helper scripts"
+for sh_name in build-context.sh fetch-meta-step.sh check-tests.sh extract-review.sh; do
   if [ -s "$EXTRACT/$sh_name" ] && bash -n "$EXTRACT/$sh_name" 2>"$WORKDIR/$sh_name.syn"; then
     ok "bash -n $sh_name"
   else
     bad "bash -n $sh_name" "clean parse" "$(cat "$WORKDIR/$sh_name.syn" 2>/dev/null || echo missing)"
   fi
 done
+if [ -s "$FETCH_META_SCRIPT" ] && bash -n "$FETCH_META_SCRIPT" 2>"$WORKDIR/fetch-meta-helper.syn"; then
+  ok "bash -n fetch-pr-metadata.sh"
+else
+  bad "bash -n fetch-pr-metadata.sh" "clean parse" "$(cat "$WORKDIR/fetch-meta-helper.syn" 2>/dev/null || echo missing)"
+fi
 if [ -s "$EXTRACT/post-pr-review.js" ]; then
   { printf 'async function __check(github, context, core) {\n'; cat "$EXTRACT/post-pr-review.js"; printf '\n}\n'; } > "$WORKDIR/post-check.js"
   if node --check "$WORKDIR/post-check.js" 2>"$WORKDIR/post-js.syn"; then ok "node --check post-pr-review.js"; else bad "node --check post-pr-review.js" "clean parse" "$(cat "$WORKDIR/post-js.syn")"; fi
@@ -747,21 +782,77 @@ for row in "HTTP 422|HttpError: 422 Unprocessable Entity" "HTTP 500|HttpError: 5
   fi
 done
 
-# ── 5. Extracted Build review context, Check Test Requirements, Extract review ─
-section "5. Behavioral tests — extracted Build review context, Check Test Requirements, and Extract review"
+# ── 5. Build review context, fetch-pr-metadata.sh, Check Tests, Extract ──────
+section "5. Behavioral tests — Build review context, fetch-pr-metadata.sh, Check Test Requirements, Extract review"
 
-# 5A: Build review context in a real temp git merge repo (HEAD^1=base, HEAD^2=PR head)
+# 5A-1: Extracted Build review context in a real temp git merge repo (no stub gh needed)
 GIT_REPO="$WORKDIR/pr-repo"; mkdir -p "$GIT_REPO"
 git -C "$GIT_REPO" init -q -b main
 git -C "$GIT_REPO" config user.email "test@example.com"; git -C "$GIT_REPO" config user.name "Test User"
 printf 'package main\nfunc main() {}\n' > "$GIT_REPO/main.go"
-git -C "$GIT_REPO" add main.go && git -C "$GIT_REPO" commit -q -m "base"
+printf 'generated v1\n' > "$GIT_REPO/gen.out"
+git -C "$GIT_REPO" add main.go gen.out && git -C "$GIT_REPO" commit -q -m "base"
 git -C "$GIT_REPO" checkout -q -b feature
 printf 'package main\nfunc main() { println("hi") }\n' > "$GIT_REPO/main.go"
-git -C "$GIT_REPO" add main.go && git -C "$GIT_REPO" commit -q -m "pr head"
+printf 'generated v2\n' > "$GIT_REPO/gen.out"
+git -C "$GIT_REPO" add main.go gen.out && git -C "$GIT_REPO" commit -q -m "pr head"
 EXPECTED_HEAD_SHA="$(git -C "$GIT_REPO" rev-parse HEAD)"
 git -C "$GIT_REPO" checkout -q main && git -C "$GIT_REPO" merge -q --no-ff feature -m "merge PR"
 
+CTX_TEMP="$WORKDIR/ctx-temp"; CTX_OUT="$WORKDIR/ctx-gh-out"; CTX_LOG="$WORKDIR/ctx.log"
+mkdir -p "$CTX_TEMP"
+
+run_build_context() {
+  : > "$CTX_OUT"
+  ( cd "$GIT_REPO" || exit 1
+    env RUNNER_TEMP="$CTX_TEMP" GITHUB_OUTPUT="$CTX_OUT" REVIEW_EXCLUDE_PATHSPECS="$1" \
+      "$BASH" --noprofile --norc -eo pipefail "$EXTRACT/build-context.sh"
+  ) > "$CTX_LOG" 2>&1
+}
+
+if run_build_context "gen.out"; then ctx_rc=0; else ctx_rc=$?; fi
+ctx_res="$(python3 -B - "$GIT_REPO/.claude-review" "$CTX_OUT" "$EXPECTED_HEAD_SHA" <<'PY'
+import pathlib, sys
+d, gh, sha = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).read_text("utf-8"), sys.argv[3]
+diff = (d / "pr.diff").read_text("utf-8") if (d / "pr.diff").is_file() else ""
+chg = (d / "changed-files.txt").read_text("utf-8").splitlines() if (d / "changed-files.txt").is_file() else []
+exc = (d / "excluded-paths.txt").read_text("utf-8").splitlines() if (d / "excluded-paths.txt").is_file() else []
+ok = (
+    f"head_sha={sha}" in gh and "empty_scope=true" not in gh
+    and "main.go" in diff and "gen.out" not in diff
+    and chg == ["main.go"] and exc == ["gen.out"]
+    and not (d / "pr-metadata.json").exists()
+)
+print("OK" if ok else f"FAIL chg={chg!r} exc={exc!r} gh={gh!r}")
+PY
+)"
+if [ "$ctx_rc" -eq 0 ] && [ "$ctx_res" = "OK" ]; then
+  ok "Build review context: emits HEAD^2, scoped pr.diff/changed-files/excluded-paths, without writing pr-metadata.json"
+else
+  bad "Build review context: emits HEAD^2, scoped pr.diff/changed-files/excluded-paths, without writing pr-metadata.json" "rc=0 OK" "rc=$ctx_rc $ctx_res log=[$(cat "$CTX_LOG")]"
+fi
+
+if run_build_context $'main.go\ngen.out'; then emp_rc=0; else emp_rc=$?; fi
+if [ "$emp_rc" -eq 0 ] && grep -F -q "empty_scope=true" "$CTX_OUT" && [ ! -s "$GIT_REPO/.claude-review/pr.diff" ]; then
+  ok "Build review context: all-excluded PR sets empty_scope=true with empty pr.diff"
+else
+  bad "Build review context: all-excluded PR sets empty_scope=true with empty pr.diff" "rc=0 empty_scope=true empty diff" "rc=$emp_rc out=[$(cat "$CTX_OUT")]"
+fi
+
+# 5A-2: Extracted Fetch and sanitize PR metadata fallback when CHECKOUT_OK=failure
+FM_WD="$WORKDIR/fm-fail-wd"; FM_DEST="$WORKDIR/fm-fail-out/pr-metadata.json"; FM_LOG="$WORKDIR/fm-fail.log"
+mkdir -p "$FM_WD/_pw/.github/actions/stage-review-skills"
+printf '#!/usr/bin/env bash\nexit 99\n' > "$FM_WD/_pw/.github/actions/stage-review-skills/fetch-pr-metadata.sh"
+chmod +x "$FM_WD/_pw/.github/actions/stage-review-skills/fetch-pr-metadata.sh"
+if ( cd "$FM_WD" && env CHECKOUT_OK=failure DEST="$FM_DEST" "$BASH" --noprofile --norc -eo pipefail "$EXTRACT/fetch-meta-step.sh" ) > "$FM_LOG" 2>&1; then fm_rc=0; else fm_rc=$?; fi
+fm_res="$(python3 -B -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); w={"title":"","body":"","author":{"login":""},"changedFiles":None,"additions":None,"deletions":None}; print("OK" if p.is_file() and json.loads(p.read_text("utf-8"))==w else repr(p.read_text("utf-8") if p.is_file() else "missing"))' "$FM_DEST")"
+if [ "$fm_rc" -eq 0 ] && [ "$fm_res" = "OK" ] && grep -F -q "::warning::" "$FM_LOG"; then
+  ok "Fetch and sanitize PR metadata: CHECKOUT_OK=failure ignores planted _pw script, warns, writes minimal empty JSON"
+else
+  bad "Fetch and sanitize PR metadata: CHECKOUT_OK=failure ignores planted _pw script, warns, writes minimal empty JSON" "rc=0 OK + ::warning::" "rc=$fm_rc $fm_res log=[$(cat "$FM_LOG")]"
+fi
+
+# 5A-3: Direct behavioral & CommonMark sanitizer tests on fetch-pr-metadata.sh
 cat > "$WORKDIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -u
@@ -776,24 +867,17 @@ echo "stub gh: unexpected: $*" >&2; exit 64
 STUB
 chmod +x "$WORKDIR/bin/gh"
 
-CTX_TEMP="$WORKDIR/ctx-temp"; CTX_OUT="$WORKDIR/ctx-gh-out"; CTX_LOG="$WORKDIR/ctx.log"
-mkdir -p "$CTX_TEMP"
-
-run_build_context() {
-  : > "$CTX_OUT"
-  # Non-matching exclude keeps EXCLUDES non-empty under Bash 3.2 set -u while running unmodified step.
-  ( cd "$GIT_REPO" || exit 1
-    env -u GITHUB_EVENT_PATH PATH="$WORKDIR/bin:$PATH" RUNNER_TEMP="$CTX_TEMP" GITHUB_OUTPUT="$CTX_OUT" \
-      GH_TOKEN=dummy REPO=example-org/example-repo PR_NUMBER=42 \
-      REVIEW_EXCLUDE_PATHSPECS="*.nonexistent-generated" "$@" \
-      "$BASH" --noprofile --norc -eo pipefail "$EXTRACT/build-context.sh"
-  ) > "$CTX_LOG" 2>&1
+META_DEST="$WORKDIR/meta-out/pr-metadata.json"; META_LOG="$WORKDIR/fetch-meta.log"
+run_fetch_meta() {
+  rm -f -- "$META_DEST"
+  env -u GITHUB_EVENT_PATH PATH="$WORKDIR/bin:$PATH" GH_TOKEN=dummy REPO=example-org/example-repo PR_NUMBER=42 DEST="$META_DEST" "$@" \
+    "$BASH" "$FETCH_META_SCRIPT" > "$META_LOG" 2>&1
 }
 
-python3 -B - "$WORKDIR/raw-meta.json" <<'PY'
+python3 -B - "$WORKDIR/raw-meta.json" "$WORKDIR/raw-meta-partial.json" "$WORKDIR/event.json" "$WORKDIR/event-large.json" <<'PY'
 import json, sys
 json.dump({
-    "title": "Fix parser<!-- hidden --> <!<x>-- nested -->\u200b\u200f\u202e\u034f\u180e\x07<<!--c-->script>alert(1)</script> bug",
+    "title": "Fix parser<!-- hidden --> <!<x>-- nested -->\u200b\u200f\u202e\u034f\u180e\x07<<!--c-->script>body</script> bug",
     "body": (
         "Summary\r\n\tLink: <https://example.com/a?b=1&c=2>\n"
         "<!-- note <https://a.example/foo-->"
@@ -802,139 +886,214 @@ json.dump({
         "if a < b and c > d: ok -> yes"
     ),
     "author": {"login": "octo\u200bcat<!--x-->"},
-    "changedFiles": 1, "additions": 1, "deletions": 1,
+    "changedFiles": 1, "additions": 2, "deletions": 3,
 }, open(sys.argv[1], "w", encoding="utf-8"))
-PY
-
-if run_build_context GH_VIEW_MODE=ok GH_META_FILE="$WORKDIR/raw-meta.json"; then ctx_rc=0; else ctx_rc=$?; fi
-ctx_res="$(python3 -B - "$GIT_REPO/.claude-review/pr-metadata.json" "$CTX_OUT" "$EXPECTED_HEAD_SHA" <<'PY'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-if not p.is_file(): print("FAIL missing"); sys.exit(0)
-m = json.loads(p.read_text("utf-8"))
-gh = pathlib.Path(sys.argv[2]).read_text("utf-8")
-all_s = m["title"] + "\n" + m["body"] + "\n" + m["author"]["login"]
-leaks = [k for k in ("<!--", "-->", "<script", "</script", "<custom", "<img", "a.example/foo", "\u200b", "\u200f", "\u202e", "\u034f", "\u180e", "\x07", "\x00", "\x1f", "\r") if k in all_s]
-ok = (
-    f"head_sha={sys.argv[3]}" in gh and not leaks
-    and "Fix parser" in m["title"] and "bug" in m["title"]
-    and "Summary\n\tLink: https://example.com/a?b=1&c=2\n" in m["body"]
-    and "if a < b and c > d: ok -> yes" in m["body"]
-    and m["author"]["login"] == "octocat" and m["changedFiles"] == 1
-)
-print("OK" if ok else f"FAIL leaks={leaks!r} m={m!r}")
-PY
-)"
-if [ "$ctx_rc" -eq 0 ] && [ "$ctx_res" = "OK" ]; then
-  ok "Build review context: sanitizes comments/tags/invisible chars, unwraps strict HTTP(S) autolink, keeps math/arrows, emits HEAD^2"
-else
-  bad "Build review context: sanitizes comments/tags/invisible chars, unwraps strict HTTP(S) autolink, keeps math/arrows, emits HEAD^2" "rc=0 OK" "rc=$ctx_rc $ctx_res log=[$(cat "$CTX_LOG")]"
-fi
-
-python3 -B - "$WORKDIR/event.json" "$WORKDIR/event-large.json" <<'PY'
-import json, sys
+json.dump({
+    "title": "Partial API", "body": "Body text", "author": {},
+    "changedFiles": 2, "additions": 4, "deletions": 1,
+}, open(sys.argv[2], "w", encoding="utf-8"))
 json.dump({
     "pull_request": {
         "title": "Env title<!-- c --><!<x>-- nest -->\u200b\u034f ok",
         "body": "Line 1\r\n<<!--c-->script>x</script>\u202e\x07Line 2",
         "user": {"login": "fallback-author"},
     }
-}, open(sys.argv[1], "w", encoding="utf-8"))
+}, open(sys.argv[3], "w", encoding="utf-8"))
 json.dump({
     "pull_request": {
         "title": "Large UTF-8 PR",
         "body": ("\u6f22" * 50000) + "<!-- hidden -->" + ("a" * 20000),
         "user": {"login": "utf8-author"},
     }
-}, open(sys.argv[2], "w", encoding="utf-8"))
+}, open(sys.argv[4], "w", encoding="utf-8"))
 PY
 
+if run_fetch_meta GH_VIEW_MODE=ok GH_META_FILE="$WORKDIR/raw-meta.json"; then fm_ok_rc=0; else fm_ok_rc=$?; fi
+fm_ok_res="$(python3 -B - "$META_DEST" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file(): print("FAIL missing"); sys.exit(0)
+m = json.loads(p.read_text("utf-8"))
+all_s = m["title"] + "\n" + m["body"] + "\n" + m["author"]["login"]
+leaks = [k for k in ("<!--", "-->", "<script", "</script", "<custom", "<img", "a.example/foo", "\u200b", "\u200f", "\u202e", "\u034f", "\u180e", "\x07", "\x00", "\x1f", "\r") if k in all_s]
+ok = (
+    not leaks and "Fix parser" in m["title"] and "bug" in m["title"]
+    and "Summary\n\tLink: https://example.com/a?b=1&c=2\n" in m["body"]
+    and "if a < b and c > d: ok -> yes" in m["body"]
+    and m["author"]["login"] == "octocat"
+    and (m["changedFiles"], m["additions"], m["deletions"]) == (1, 2, 3)
+)
+print("OK" if ok else f"FAIL leaks={leaks!r} m={m!r}")
+PY
+)"
+if [ "$fm_ok_rc" -eq 0 ] && [ "$fm_ok_res" = "OK" ]; then
+  ok "fetch-pr-metadata.sh: gh pr view ok sanitizes comments/tags/invisible chars, unwraps autolink, preserves counts"
+else
+  bad "fetch-pr-metadata.sh: gh pr view ok sanitizes comments/tags/invisible chars, unwraps autolink, preserves counts" "rc=0 OK" "rc=$fm_ok_rc $fm_ok_res log=[$(cat "$META_LOG")]"
+fi
+
 for fb_mode in fail invalid; do
-  if run_build_context GH_VIEW_MODE="$fb_mode" GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event.json"; then fb_rc=0; else fb_rc=$?; fi
-  fb_res="$(python3 -B -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); m=json.loads(p.read_text("utf-8")) if p.is_file() else {}; print("OK" if m.get("title")=="Env title ok" and m.get("body")=="Line 1\nxLine 2" and (m.get("author") or {}).get("login")=="fallback-author" and m.get("changedFiles") is None and m.get("additions") is None and m.get("deletions") is None else repr(m))' "$GIT_REPO/.claude-review/pr-metadata.json")"
-  if [ "$fb_rc" -eq 0 ] && [ "$fb_res" = "OK" ] && grep -F -q "::warning::" "$CTX_LOG"; then
-    ok "Build review context: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH"
+  if run_fetch_meta GH_VIEW_MODE="$fb_mode" GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event.json"; then fb_rc=0; else fb_rc=$?; fi
+  fb_res="$(python3 -B -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); m=json.loads(p.read_text("utf-8")) if p.is_file() else {}; print("OK" if m.get("title")=="Env title ok" and m.get("body")=="Line 1\nxLine 2" and (m.get("author") or {}).get("login")=="fallback-author" and m.get("changedFiles") is None and m.get("additions") is None and m.get("deletions") is None else repr(m))' "$META_DEST")"
+  if [ "$fb_rc" -eq 0 ] && [ "$fb_res" = "OK" ] && grep -F -q "::warning::" "$META_LOG"; then
+    ok "fetch-pr-metadata.sh: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH"
   else
-    bad "Build review context: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH" "rc=0 OK + ::warning::" "rc=$fb_rc $fb_res"
+    bad "fetch-pr-metadata.sh: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH" "rc=0 OK + ::warning::" "rc=$fb_rc $fb_res"
   fi
 done
 
-if run_build_context GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event-large.json"; then lg_rc=0; else lg_rc=$?; fi
-lg_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); b=m.get("body",""); t=m.get("title"); want=("\u6f22"*50000)+("a"*(65536-50000-len("<!-- hidden -->"))); print("OK" if t=="Large UTF-8 PR" and b==want and len(b)<=65536 and "<!--" not in b and (m.get("author") or {}).get("login")=="utf8-author" else f"FAIL len={len(b)} title={t!r}")' "$GIT_REPO/.claude-review/pr-metadata.json" 2>&1)"
-if [ "$lg_rc" -eq 0 ] && [ "$lg_res" = "OK" ]; then
-  ok "Build review context: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars"
+if run_fetch_meta GH_VIEW_MODE=ok GH_META_FILE="$WORKDIR/raw-meta-partial.json" GITHUB_EVENT_PATH="$WORKDIR/event.json"; then pa_rc=0; else pa_rc=$?; fi
+pa_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); print("OK" if m.get("title")=="Partial API" and m.get("body")=="Body text" and (m.get("author") or {}).get("login")=="fallback-author" and (m.get("changedFiles"),m.get("additions"),m.get("deletions"))==(2,4,1) else repr(m))' "$META_DEST" 2>&1)"
+if [ "$pa_rc" -eq 0 ] && [ "$pa_res" = "OK" ]; then
+  ok "fetch-pr-metadata.sh: partial API metadata missing author.login falls back to GITHUB_EVENT_PATH login"
 else
-  bad "Build review context: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars" "rc=0 OK" "rc=$lg_rc $lg_res"
+  bad "fetch-pr-metadata.sh: partial API metadata missing author.login falls back to GITHUB_EVENT_PATH login" "rc=0 OK" "rc=$pa_rc $pa_res"
+fi
+
+if run_fetch_meta GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event-large.json"; then lg_rc=0; else lg_rc=$?; fi
+lg_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); b=m.get("body",""); t=m.get("title"); want=("\u6f22"*50000)+("a"*(65536-50000-len("<!-- hidden -->"))); print("OK" if t=="Large UTF-8 PR" and b==want and len(b)<=65536 and "<!--" not in b and (m.get("author") or {}).get("login")=="utf8-author" else f"FAIL len={len(b)} title={t!r}")' "$META_DEST" 2>&1)"
+if [ "$lg_rc" -eq 0 ] && [ "$lg_res" = "OK" ]; then
+  ok "fetch-pr-metadata.sh: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars"
+else
+  bad "fetch-pr-metadata.sh: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars" "rc=0 OK" "rc=$lg_rc $lg_res"
 fi
 
 for ev_case in "unset|" "missing|$WORKDIR/no-such-event.json"; do
   ev_lbl="${ev_case%%|*}"; ev_val="${ev_case#*|}"
   if [ -n "$ev_val" ]; then
-    run_build_context GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$ev_val"; ev_rc=$?
+    run_fetch_meta GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$ev_val"; ev_rc=$?
   else
-    run_build_context GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json"; ev_rc=$?
+    run_fetch_meta GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json"; ev_rc=$?
   fi
-  ev_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); print("OK" if m.get("title")=="" and m.get("body")=="" and (m.get("author") or {}).get("login")=="" and m.get("changedFiles") is None else repr(m))' "$GIT_REPO/.claude-review/pr-metadata.json" 2>&1)"
+  ev_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); print("OK" if m.get("title")=="" and m.get("body")=="" and (m.get("author") or {}).get("login")=="" and m.get("changedFiles") is None else repr(m))' "$META_DEST" 2>&1)"
   if [ "$ev_rc" -eq 0 ] && [ "$ev_res" = "OK" ]; then
-    ok "Build review context: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly"
+    ok "fetch-pr-metadata.sh: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly"
   else
-    bad "Build review context: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly" "rc=0 OK" "rc=$ev_rc $ev_res"
+    bad "fetch-pr-metadata.sh: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly" "rc=0 OK" "rc=$ev_rc $ev_res"
   fi
 done
 
-# Separate stress tests (<2s each) + unclosed comment/tag, 64 KiB truncation, and reconstitution regressions
-python3 -B - "$GIT_REPO" "$WORKDIR/bin:$PATH" "$CTX_TEMP" "$CTX_OUT" "$WORKDIR/raw-meta-san.json" "$EXTRACT/build-context.sh" "$BASH" > "$WORKDIR/sanitize.tsv" <<'PY' || { echo "ERROR: sanitize runner failed" >&2; exit 1; }
+# CommonMark code-span/fence preservation, breakout guards, unclosed-HTML truncation, and 64 KiB perf (<5s each)
+python3 -B - "$WORKDIR/bin:$PATH" "$WORKDIR/raw-meta-san.json" "$META_DEST" "$FETCH_META_SCRIPT" "$BASH" > "$WORKDIR/sanitize.tsv" <<'PY' || { echo "ERROR: sanitize runner failed" >&2; exit 1; }
 import json, os, pathlib, subprocess, sys, time
 
-repo, path_v, rtemp, ghout, meta_f, script, bash = sys.argv[1:8]
-meta_out = pathlib.Path(repo) / ".claude-review/pr-metadata.json"
+path_v, meta_f, dest_f, script, bash = sys.argv[1:6]
+dest_p = pathlib.Path(dest_f)
 base_env = dict(
-    os.environ, PATH=path_v, RUNNER_TEMP=rtemp, GITHUB_OUTPUT=ghout, GH_TOKEN="dummy",
-    REPO="example-org/example-repo", PR_NUMBER="42", REVIEW_EXCLUDE_PATHSPECS="*.nonexistent-generated",
-    GH_VIEW_MODE="ok", GH_META_FILE=meta_f,
+    os.environ, PATH=path_v, GH_TOKEN="dummy", REPO="example-org/example-repo",
+    PR_NUMBER="42", DEST=dest_f, GH_VIEW_MODE="ok", GH_META_FILE=meta_f,
 )
 base_env.pop("GITHUB_EVENT_PATH", None)
+MARK = "[unclosed HTML stripped]"
 
 
 def run_san(title, body):
     json.dump({"title": title, "body": body, "author": {"login": "octocat"}, "changedFiles": 1, "additions": 1, "deletions": 1}, open(meta_f, "w", encoding="utf-8"))
     t0 = time.monotonic()
-    proc = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", script], cwd=repo, env=base_env, capture_output=True, text=True)
+    proc = subprocess.run([bash, script], env=base_env, capture_output=True, text=True)
     dt = time.monotonic() - t0
-    return proc.returncode, dt, json.loads(meta_out.read_text("utf-8")) if meta_out.is_file() else {}
+    return proc.returncode, dt, json.loads(dest_p.read_text("utf-8")) if dest_p.is_file() else {}
 
 
 def emit(name, ok_v, exp="", act=""):
     print(f"PASS\t{name}" if ok_v else f"FAIL\t{name}\t{exp}\t{str(act).replace(chr(10), ' ')}")
 
 
-rc, dt, m = run_san("<!--" * 8000, "-->" + ("<!--" * 8000))
-leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
-emit("Build review context: unclosed-comment stress finishes in <2s with empty sanitized output", rc == 0 and dt < 2.0 and not leaks and m.get("title") == "" and m.get("body") == "", "rc=0 dt<2s empty", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
-
-deep = ("<!" * 12) + ("x>" * 12) + ("<" * 12) + ("script>" * 12) + "if a < b and c > d: ok -> yes"
-rc, dt, m = run_san(deep, ("<" * 10000) + ("a>" * 10000))
-leaks = [k for k in ("<!--", "-->", "<script", "<a") if k in (m.get("title", "") + m.get("body", ""))]
-emit("Build review context: tag-nesting + >8-deep stress finishes in <2s with zero residual tags", rc == 0 and dt < 2.0 and not leaks and "if a" in m.get("title", "") and "ok" in m.get("title", ""), "rc=0 dt<2s no leaks", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
-
+# CommonMark code-span / fence preservation, breakout guards, unclosed HTML, math, reconstitution
 cases = (
-    ("unclosed HTML comment drops tail", "Visible <!-- hidden tail", "Visible "),
-    ("nested re-assembled unclosed comment drops tail", "Visible <!<b>-- hidden tail", "Visible "),
-    ("64 KiB-truncated closed comment drops tail", "Visible <!-- " + ("x" * 70000) + " -->", "Visible "),
-    ("unterminated tag drops tail", "Visible <tag attr value", "Visible "),
-    ("CommonMark Type 6 multiline unterminated tag drops tail", "Visible <div\nblock-body\n\nNormal", "Visible "),
-    ("64 KiB-truncated closed tag drops tail", 'Visible <div title="clipped-' + ("x" * 70000) + '"></div>', "Visible "),
-    ("stray comment-closer tag reconstitution stripped", "ok<-->script>alert(1)</script>", "okalert(1)"),
-    ("stray comment-closer comment reconstitution drops tail", "ok<-->!-- hidden", "ok"),
+    ("backticked HTML tokens preserved verbatim", "Handles `<!--`, `<div`, `<https://example.com>`, and `-->` safely.", "Handles `<!--`, `<div`, `<https://example.com>`, and `-->` safely."),
+    ("backtick fence preserves HTML while stripping invisible/bidi chars", "Before\n```html\n<!-- comment -->\n<div\u202e\u200b\u034f\u180e>hi</div>\n```\nAfter", "Before\n```html\n<!-- comment -->\n<div>hi</div>\n```\nAfter"),
+    ("tilde fence preserves HTML while stripping invisible/bidi chars", "Before\n~~~xml\n<tag attr=\"x\u200b\">\n<!-- keep -->\n~~~\nAfter", "Before\n~~~xml\n<tag attr=\"x\">\n<!-- keep -->\n~~~\nAfter"),
+    ("invalid backtick-in-info-string fence does not shield HTML comment", "```lang`x\n<!-- hidden -->\nvisible", "```lang`x\n\nvisible"),
+    ("backticks inside real HTML comment stripped with comment", "Visible <!-- `code` hidden --> after", "Visible  after"),
+    ("unclosed inline backtick does not shield unclosed HTML comment", "Visible `unclosed <!-- hidden", f"Visible `unclosed {MARK}"),
+    ("odd-backslash escaped opening backtick does not shield HTML comment", r"Visible \`<!-- hidden -->` after", r"Visible \`` after"),
+    ("cross-paragraph backtick does not shield HTML comment", "Visible `p1\n\n<!-- hidden\n\np2`", f"Visible `p1\n\n{MARK}"),
+    ("fence-interrupted backtick does not shield HTML comment", "Visible `p1\n```\ncode\n```\n<!-- hidden -->\np2`", "Visible `p1\n```\ncode\n```\n\np2`"),
+    ("unclosed HTML comment drops tail with marker", "Visible <!-- hidden tail", f"Visible {MARK}"),
+    ("nested re-assembled unclosed comment drops tail with marker", "Visible <!<b>-- hidden tail", f"Visible {MARK}"),
+    ("64 KiB-truncated closed comment drops tail with marker", "Visible <!-- " + ("x" * 70000) + " -->", f"Visible {MARK}"),
+    ("block-start unterminated div drops tail with marker", "<div\nblock-body\n\nNormal", MARK),
+    ("space-preceded unterminated div drops tail with marker", "Visible <div\nblock-body\n\nNormal", f"Visible {MARK}"),
+    ("64 KiB-truncated closed tag drops tail with marker", 'Visible <div title="clipped-' + ("x" * 70000) + '"></div>', f"Visible {MARK}"),
+    ("space-preceded unterminated tag drops tail with marker", "Visible <tag attr value", f"Visible {MARK}"),
+    ("mid-line unspaced math preserved verbatim", "Check x<y in loop.\n\nMore text.", "Check x<y in loop.\n\nMore text."),
+    ("mid-line closed tag stripped", "x<custom>inner</custom>", "xinner"),
+    ("stray comment-closer tag reconstitution stripped", "ok<-->script>body</script>", "okbody"),
+    ("stray comment-closer comment reconstitution drops tail with marker", "ok<-->!-- hidden", f"ok {MARK}"),
+    ("backticked comment closer in Mermaid prose preserved verbatim", "Use `-->` in Mermaid", "Use `-->` in Mermaid"),
     ("benign spaced comparison and single-dash arrow preserved verbatim", "if a < b and c > d: ok -> yes", "if a < b and c > d: ok -> yes"),
+    # Class 1: Single-line inline code spans (cross-line backticks never shield HTML)
+    ("cross-line backticks across HTML comment strip comment", "Visible `a\n<!-- note -->\nb` end", "Visible `a\n\nb` end"),
+    ("cross-line backticks across whitespace blank line strip comment", "Visible `a\n \n<!-- note -->\nb` end", "Visible `a\n \n\nb` end"),
+    ("cross-line backticks across ATX heading strip comment", "Visible `a\n# H <!-- note -->\nb` end", "Visible `a\n# H \nb` end"),
+    ("cross-line backticks across blockquote line strip comment", "Visible `a\n> <!-- note -->\nb` end", "Visible `a\n> \nb` end"),
+    ("cross-line backticks across list item strip comment", "Visible `a\n- <!-- note -->\nb` end", "Visible `a\n- \nb` end"),
+    ("cross-line backticks across Setext underline strip comment", "Visible `a\n---\n<!-- note -->\nb` end", "Visible `a\n---\n\nb` end"),
+    # Class 2: Line-start CommonMark 4.6 HTML blocks Types 1-7
+    ("Type 6 HTML block strips comment inside nested fence", "<div>\n```\n<!-- note -->\n```\n</div>", "\n```\n\n```\n"),
+    ("Type 6 HTML block strips comment inside inline backticks", "<div>`<!-- note -->`</div>", "``"),
+    ("Type 1 <pre> spans blank line and strips comment inside fence", "<pre>\n\n```\n<!-- note -->\n```\n</pre>", "\n\n```\n\n```\n"),
+    ("Type 2 closing line strips comment inside inline backticks", "<!-- x -->`<!-- note -->`", "``"),
+    ("top-level > line does not end Type 6 HTML block", "<div>\n>\n```\n<!-- note -->\n```\n</div>", "\n>\n```\n\n```\n"),
+    ("positive: <details> followed by blank line preserves fenced comment", "<details>\n<summary>Logs</summary>\n\n```\n<!-- keep -->\n```\n</details>", "\nLogs\n\n```\n<!-- keep -->\n```\n"),
+    # Class 3: Types 3/4/5 (PI / Declaration / CDATA) block and inline
+    ("Type 3 PI block strips inner fence and comment", "<?xml\n```\n<!-- note -->\n```\n?>", ""),
+    ("Type 4 declaration block strips inner comment", "<!DOCTYPE html\n```\n<!-- note -->\n```\n>", "\n```\n>"),
+    ("Type 5 CDATA block strips inner fence and comment", "<![CDATA[\n```\n<!-- note -->\n```\n]]>", ""),
+    ("inline closed PI stripped", "Visible <?pi x?> after", "Visible  after"),
+    ("inline unclosed PI drops tail with marker", "Visible <?pi unclosed", f"Visible {MARK}"),
+    ("inline closed CDATA stripped", "Visible <![CDATA[x]]> after", "Visible  after"),
+    ("inline unclosed CDATA drops tail with marker", "Visible <![CDATA[unclosed", f"Visible {MARK}"),
+    ("inline closed declaration stripped", "Visible <!ENTITY x> after", "Visible  after"),
+    ("inline unclosed declaration drops tail with marker", "Visible <!ENTITY unclosed", f"Visible {MARK}"),
+    # Class A: Container-prefixed CommonMark 4.6 HTML blocks
+    ("unordered list Type 6 HTML block strips comment inside fence", "- <div>\n  ```\n  <!-- note -->\n  ```\n  </div>", "- \n  ```\n  \n  ```\n  "),
+    ("ordered list Type 6 HTML block strips comment inside fence", "1. <div>\n   ```\n   <!-- note -->\n   ```\n   </div>", "1. \n   ```\n   \n   ```\n   "),
+    ("blockquote Type 6 HTML block strips inline-backtick comment", "> <div>`<!-- note -->`</div>", "> ``"),
+    ("blockquote Type 1 <pre> block strips inline-backtick comment", "> <pre>\n> `<!-- note -->`\n> </pre>", "> \n> ``\n> "),
+    ("deeper > > does not end bq_depth=1 Type 6 HTML block", "> <div>\n> >\n> `<!-- note -->`\n> </div>", "> \n> >\n> ``\n> "),
+    ("positive: unordered list <details> preserves fence after blank line", "- <details>\n  <summary>S</summary>\n\n  ```\n  <!-- keep -->\n  ```\n  </details>", "- \n  S\n\n  ```\n  <!-- keep -->\n  ```\n  "),
+    ("positive: blockquote <details> preserves code span after blank line", "> <details>\n> <summary>S</summary>\n>\n> `<!-- keep -->`\n> </details>", "> \n> S\n>\n> `<!-- keep -->`\n> "),
+    ("4-space ordered-list continuation Type 6 HTML block strips comment", "10. item\n    <div>`<!-- note -->`</div>", "10. item\n    ``"),
+    ("tab list-continuation Type 6 HTML block strips comment", "1.\titem\n\t<div>`<!-- note -->`</div>", "1.\titem\n\t``"),
+    ("4-space list-continuation Type 1 <pre> across blank line strips comment", "10. item\n    <pre>\n\n    `<!-- note -->`\n    </pre>", "10. item\n    \n\n    ``\n    "),
+    ("positive: 4-space list-continuation blockquote <details> preserves code after > blank line", "10. item\n    > <details>\n    > <summary>S</summary>\n    >\n    > `<!-- keep -->`\n    > </details>", "10. item\n    > \n    > S\n    >\n    > `<!-- keep -->`\n    > "),
+    # Class B: Quoted > inside inline HTML tag attributes
+    ("double-quoted > inside inline tag attribute strips tag and comment", 'foo <span title=">`<!-- note -->`">bar</span>', "foo bar"),
+    ("single-quoted > inside inline tag attribute strips tag and comment", "foo <span title='>`<!-- note -->`'>bar</span>", "foo bar"),
+    ("multiline quoted > inside inline tag attribute strips tag and comment", 'foo <span title=">\n`<!-- note -->`\n">bar</span>', "foo bar"),
+    ("64 KiB-truncated tag with quoted > drops tail with marker", 'Visible <div title="a > ' + ("x" * 70000) + '"></div>', f"Visible {MARK}"),
+    ("unspaced math x<y preserved while closed z<w>0 strips <w>", "Check x<y and z<w>0", "Check x<y and z0"),
 )
 for i in range(0, len(cases), 2):
     pair = cases[i : i + 2]
     rc, _, m = run_san(pair[0][1], pair[1][1] if len(pair) > 1 else "")
     for (lbl, _, want), field in zip(pair, ("title", "body")):
         got = m.get(field)
-        bad_toks = [k for k in ("<script>", "<!--", "-->") if isinstance(got, str) and k in got]
-        emit(f"Build review context: {lbl}", rc == 0 and got == want and not bad_toks, repr(want), f"rc={rc} got={got!r} bad={bad_toks!r}")
+        emit(f"fetch-pr-metadata.sh: {lbl}", rc == 0 and got == want, repr(want), f"rc={rc} got={got!r}")
+
+# 64 KiB adversarial performance tests (<5s each, direct helper invocation without git forks)
+rc, dt, m = run_san(("a`\n\n" * 15000) + "<!--x-->", "a" + ("`" * 30000) + "<!--x-->")
+leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
+emit("fetch-pr-metadata.sh perf: 30k unclosed inline backticks + 15k broken spans + comment finishes in <5s", rc == 0 and dt < 5.0 and not leaks and m.get("title") == ("a`\n\n" * 15000) and m.get("body") == "a" + ("`" * 30000), "rc=0 dt<5s no leaks", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
+
+rc, dt, m = run_san("<!--" * 8000, "-->" + ("<!--" * 8000))
+leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
+emit("fetch-pr-metadata.sh perf: 8k unclosed comments finish in <5s with marker and zero leaks", rc == 0 and dt < 5.0 and not leaks and m.get("title") == MARK and m.get("body") == f" {MARK}", f"rc=0 dt<5s {MARK}", f"rc={rc} dt={dt:.2f}s t={m.get('title')!r} b={m.get('body')!r}")
+
+deep = ("<!" * 12) + ("x>" * 12) + ("<" * 12) + ("script>" * 12) + "if a < b and c > d: ok -> yes"
+rc, dt, m = run_san(deep, ("<" * 10000) + ("a>" * 10000))
+leaks = [k for k in ("<!--", "-->", "<script", "<a") if k in (m.get("title", "") + m.get("body", ""))]
+emit("fetch-pr-metadata.sh perf: 10k nested tags + >8-deep nesting finish in <5s with zero residual tags", rc == 0 and dt < 5.0 and not leaks and "if a" in m.get("title", "") and "ok" in m.get("title", ""), "rc=0 dt<5s no leaks", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
+
+rc, dt, m = run_san(("-" * 65535) + ">", ("-" * 65000) + "x-->")
+leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
+emit("fetch-pr-metadata.sh perf: 64 KiB dash flood finishes in <5s with zero stray closers", rc == 0 and dt < 5.0 and not leaks and m.get("title") == "" and m.get("body") == ("-" * 65000) + "x", "rc=0 dt<5s linear", f"rc={rc} dt={dt:.2f}s leaks={leaks!r} len_b={len(m.get('body',''))}")
+
+rc, dt, m = run_san(('x<a b=">"' * 5000) + ' c="' + ("a" * 10000) + ">", ("> " * 20000) + "<a " + ("<b " * 5000) + ">")
+leaks = [k for k in ("<a ", "<b ") if k in m.get("body", "")]
+emit("fetch-pr-metadata.sh perf: 64 KiB quoted-attr + container-prefix nested tags finish in <5s", rc == 0 and dt < 5.0 and not leaks and m.get("body") == ("> " * 20000) + MARK, "rc=0 dt<5s linear", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
 PY
 while IFS=$'\t' read -r verdict name exp act; do
   if [ "$verdict" = "PASS" ]; then ok "$name"; else bad "$name" "$exp" "$act"; fi
