@@ -79,11 +79,17 @@ for gone in 'id: turns' 'steps.turns' '50 + n * 3' '50 + 3' 'MAX_TURNS' '-gt 80'
 done
 
 GROK_TIMEOUT="$(awk '/^  grok-review:[[:space:]]*$/ { on = 1; next } on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit } on { print }' "$WF" \
-  | awk '/^    timeout-minutes:/ { print; exit }')"
-if printf '%s\n' "$GROK_TIMEOUT" | grep -q -E '^    timeout-minutes: 15[[:space:]]*$'; then
-  ok "grok-review timeout is 15 minutes"
+  | awk '/^    #/ { note = note $0 "\n"; next } /^    timeout-minutes:/ { printf "%s%s\n", note, $0; exit } { note = "" }')"
+if printf '%s\n' "$GROK_TIMEOUT" | grep -q -E '^    timeout-minutes: 30[[:space:]]*$'; then
+  ok "grok-review timeout is 30 minutes"
 else
-  bad "grok-review timeout is 15 minutes" "${GROK_TIMEOUT:-no job-level timeout-minutes}"
+  bad "grok-review timeout is 30 minutes" "${GROK_TIMEOUT:-no job-level timeout-minutes}"
+fi
+if printf '%s\n' "$GROK_TIMEOUT" | grep '^    #' | grep -q -E '(^|[^0-9])30 min' \
+  && printf '%s\n' "$GROK_TIMEOUT" | grep '^    #' | grep -q -E '(^|[^0-9])100 turns'; then
+  ok "timeout comment states 30 minutes and 100 turns"
+else
+  bad "timeout comment states 30 minutes and 100 turns" "${GROK_TIMEOUT:-no comment}"
 fi
 
 if grep -F -q -- '--no-auto-update' "$WF"; then

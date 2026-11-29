@@ -446,7 +446,7 @@ Runs Grok 4.7 as a complementary PR reviewer alongside Claude, Codex, and Gemini
 - **Secret redaction**: `XAI_API_KEY` is stripped from the captured review text before it leaves the read-only job.
 - **Separate post-feedback job**: hardcoded `event: 'COMMENT'` — no APPROVE path.
 - **Same-repo-only gate**: Fork PRs blocked. `@grok` on a PR review comment re-triggers.
-- **Turn cap**: flat 100 turns on every review, whatever the changed-file count. Job `timeout-minutes: 15`.
+- **Turn cap**: flat 100 turns on every review, whatever the changed-file count. Job `timeout-minutes: 30`.
 - **CODEOWNERS**: security-engineering review required on any change.
 
 **Minimal caller** (drop this in `.github/workflows/grok-code.yml` of a consumer repo):

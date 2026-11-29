@@ -235,7 +235,10 @@ jobs:
       group: grok-review-job-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: false
 
-    timeout-minutes: 15
+    # Wall-clock ceiling on the agent: 30 minutes for a flat 100 turns.
+    # The turn cap bounds tool-call turns, not wall time; 30 min is the
+    # backstop if the turn cap is ever miscounted.
+    timeout-minutes: 30
     permissions:
       contents: read
 
@@ -580,7 +583,7 @@ jobs:
           # ENG-8651: fail closed before post-feedback if a staged SKILL.md was not read.
           TRACE="${RUNNER_TEMP}/grok-trace.jsonl"
           rm -f -- "$GRAPHIFY_QUERY_LOG"
-          # Flat 100 turns on every review. Job timeout-minutes: 15 is the wall clock.
+          # Flat 100 turns on every review. Job timeout-minutes: 30 is the wall clock.
           grok \
             --prompt-file "$PROMPT_FILE" \
             --output-format streaming-json \
