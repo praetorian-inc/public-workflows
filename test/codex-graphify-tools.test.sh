@@ -93,11 +93,7 @@ fi
 
 # Extract and execute the real Python TOML writer, then apply codex-action's
 # writeProxyConfig.ts prepend/append transformation and validate with tomllib.
-printf '%s\n' "$cfg_step" | awk '
-  /python3 -I - "\$\{HOME\}\/\.codex\/config\.toml" "\$GRAPHIFY_ARGS_JSON"/ { on = 1; next }
-  on && /^[[:space:]]*PY$/ { exit }
-  on { sub(/^          /, ""); print }
-' > "$T/write_cfg.py"
+extract_codex_config_writer "$WF" > "$T/write_cfg.py"
 
 if [ ! -s "$T/write_cfg.py" ]; then
   bad "extracted Codex config writer is non-empty" "extraction produced empty file"
@@ -107,21 +103,12 @@ fi
 
 synth_args="$(synthetic_graphify_args_json)"
 if python3 -I "$T/write_cfg.py" "$T/config.toml" "$synth_args" &&
-   python3 -I - "$T/config.toml" "$synth_args" <<'PY'
+   merge_codex_proxy_config "$T/config.toml" > "$T/merged.toml" &&
+   python3 -I - "$T/merged.toml" "$synth_args" <<'PY'
 import json, sys, tomllib
 
-raw = open(sys.argv[1], encoding="utf-8").read()
+merged = open(sys.argv[1], encoding="utf-8").read()
 expected_args = json.loads(sys.argv[2])
-# Mirror openai/codex-action writeProxyConfig.ts: prepend root model_provider
-# and append [model_providers.codex-action-responses-proxy].
-merged = (
-    'model_provider = "codex-action-responses-proxy"\n\n'
-    + raw
-    + '\n[model_providers.codex-action-responses-proxy]\n'
-    + 'name = "codex-action-responses-proxy"\n'
-    + 'base_url = "http://127.0.0.1:12345/v1"\n'
-    + 'wire_api = "responses"\n'
-)
 data = tomllib.loads(merged)
 assert data["model_provider"] == "codex-action-responses-proxy", data
 assert data["model_providers"]["codex-action-responses-proxy"]["wire_api"] == "responses", data

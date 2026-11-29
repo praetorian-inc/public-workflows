@@ -192,7 +192,7 @@ jobs:
   graphify-mcp-smoke:
     name: graphify MCP smoke test
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -207,5 +207,5 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Smoke-test install-graphify-mcp + graphify.serve + querylog (LAB-8389)
+      - name: Smoke-test install-graphify-mcp + graphify.serve + Gemini/Codex config (LAB-8389)
         run: bash test/smoke-graphify-mcp.sh

@@ -300,16 +300,24 @@ fi
 
 # Execute the real extracted Python settings injector against the real
 # settings.json heredoc and verify mcpServers.graphify structure & tool lists.
-awk -v start="cat > .gemini/settings.json <<'SETTINGS_EOF'" '
-  index($0, start) { on = 1; next }
-  on && /^[[:space:]]*SETTINGS_EOF$/ { exit }
-  on { print }
-' "$WF" > "$DT/settings.json"
-printf '%s\n' "$run_step" | awk '
-  /python3 -I - \.gemini\/settings\.json "\$GRAPHIFY_ARGS_JSON"/ { on = 1; next }
-  on && /^[[:space:]]*PY$/ { exit }
-  on { sub(/^          /, ""); print }
-' > "$DT/inject.py"
+extract_gemini_base_settings "$WF" > "$DT/settings.json"
+if python3 -I - "$DT/settings.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1], encoding="utf-8"))
+core = s["tools"]["core"]
+assert core == [
+    "read_file", "read_many_files", "glob", "grep_search",
+    "list_directory", "activate_skill",
+], core
+assert not any(t.startswith("mcp_graphify_") for t in core), core
+PY
+then
+  ok "base SETTINGS_EOF tools.core holds only the 6 read-only built-ins (no mcp_graphify_*)"
+else
+  bad "base SETTINGS_EOF tools.core holds only the 6 read-only built-ins (no mcp_graphify_*)" "unexpected tools.core in base settings.json"
+fi
+
+extract_gemini_settings_injector "$WF" > "$DT/inject.py"
 if [ ! -s "$DT/inject.py" ]; then
   bad "extracted Gemini settings injector is non-empty" "extraction produced empty file"
 else
@@ -333,13 +341,21 @@ assert g["includeTools"] == [
     "god_nodes", "graph_stats", "shortest_path",
 ]
 assert g["excludeTools"] == ["list_prs", "get_pr_impact", "triage_prs"]
+expected_mcp_core = [f"mcp_graphify_{t}" for t in g["includeTools"]]
+assert s["tools"]["core"] == [
+    "read_file", "read_many_files", "glob", "grep_search",
+    "list_directory", "activate_skill",
+    *expected_mcp_core,
+], s["tools"]["core"]
+for denied_mcp in ("mcp_graphify_list_prs", "mcp_graphify_get_pr_impact", "mcp_graphify_triage_prs"):
+    assert denied_mcp not in s["tools"]["core"], denied_mcp
 assert "run_shell_command" not in s["tools"]["core"]
 assert "run_shell_command" in s["tools"]["exclude"]
 PY
 then
-  ok "extracted settings injector round-trips gnarly args into valid mcpServers.graphify JSON"
+  ok "extracted settings injector round-trips gnarly args and appends the 7 mcp_graphify_* tools to tools.core"
 else
-  bad "extracted settings injector round-trips gnarly args into valid mcpServers.graphify JSON" "generated settings.json failed validation"
+  bad "extracted settings injector round-trips gnarly args and appends the 7 mcp_graphify_* tools to tools.core" "generated settings.json failed validation"
 fi
 
 echo

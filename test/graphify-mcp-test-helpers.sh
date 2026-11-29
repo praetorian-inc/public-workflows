@@ -88,3 +88,46 @@ print(json.dumps([
 ], separators=(",", ":")))
 PY
 }
+
+# Extract the base .gemini/settings.json heredoc (SETTINGS_EOF) from gemini-code.yml.
+extract_gemini_base_settings() {
+  awk -v start="cat > .gemini/settings.json <<'SETTINGS_EOF'" '
+    index($0, start) { on = 1; next }
+    on && /^[[:space:]]*SETTINGS_EOF$/ { exit }
+    on { print }
+  ' "$1"
+}
+
+# Extract the Python settings injector from gemini-code.yml's Run Gemini PR Review step.
+extract_gemini_settings_injector() {
+  awk '/- name: Run Gemini PR Review/ { in_step=1; next } in_step && /- name: / { exit } in_step { print }' "$1" |
+    awk '
+      /python3 -I - \.gemini\/settings\.json "\$GRAPHIFY_ARGS_JSON"/ { on = 1; next }
+      on && /^[[:space:]]*PY$/ { exit }
+      on { sub(/^          /, ""); print }
+    '
+}
+
+# Extract the Python TOML config writer from codex-code.yml's Configure graphify step.
+extract_codex_config_writer() {
+  awk '/- name: Configure graphify MCP server and reset query log/ { in_step=1; next } in_step && /- name: / { exit } in_step { print }' "$1" |
+    awk '
+      /python3 -I - "\$\{HOME\}\/\.codex\/config\.toml" "\$GRAPHIFY_ARGS_JSON"/ { on = 1; next }
+      on && /^[[:space:]]*PY$/ { exit }
+      on { sub(/^          /, ""); print }
+    '
+}
+
+# Mirror openai/codex-action writeProxyConfig.ts: prepend root model_provider
+# and append [model_providers.codex-action-responses-proxy] around raw config.toml.
+merge_codex_proxy_config() {
+  printf 'model_provider = "codex-action-responses-proxy"\n\n'
+  cat "$1"
+  cat <<'TOML'
+
+[model_providers.codex-action-responses-proxy]
+name = "codex-action-responses-proxy"
+base_url = "http://127.0.0.1:12345/v1"
+wire_api = "responses"
+TOML
+}

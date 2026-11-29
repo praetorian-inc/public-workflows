@@ -16,13 +16,17 @@ name: Gemini PR Assistant (Callable)
 #     environment, so a prompt-injected agent has no credential to exfiltrate and no
 #     way to write to the PR. A separate minimal `post-feedback` job (pull-requests:
 #     write, runs zero untrusted code) posts the captured review as event='COMMENT'.
-#   - Tool surface: `tools.core` is an allowlist of read-only built-ins
-#     (read_file, read_many_files, glob, grep_search, list_directory) plus
-#     activate_skill. run_shell_command is NOT listed in tools.core and is
-#     explicitly denied in tools.exclude and ci-review-deny.toml — Gemini has
-#     zero shell access. write_file / replace / web_fetch / google_web_search /
-#     save_memory stay denied. grep_search stays — a PR reviewer still needs it
-#     for hunks and for symbols the graph omits.
+#   - Tool surface: `tools.core` is a strict default-deny allowlist of
+#     read-only built-ins (read_file, read_many_files, glob, grep_search,
+#     list_directory) plus activate_skill; when graphify-out/graph.json exists,
+#     the 7 read-only `mcp_graphify_*` FQNs are appended to `tools.core`
+#     alongside `mcpServers.graphify` (`includeTools`/`excludeTools`) so
+#     strict default-deny allowlisting is preserved. run_shell_command is NOT
+#     listed in tools.core and is explicitly denied in tools.exclude and
+#     ci-review-deny.toml — Gemini has zero shell access. write_file / replace /
+#     web_fetch / google_web_search / save_memory stay denied. grep_search
+#     stays — a PR reviewer still needs it for hunks and for symbols the graph
+#     omits.
 #   - Local stdio graphify MCP server only, NO containers — unlike Google's
 #     official PR-review example (which posts via a Docker-run
 #     github-mcp-server), we keep Harden-Runner's
@@ -30,8 +34,8 @@ name: Gemini PR Assistant (Callable)
 #     exists, .gemini/settings.json registers one pinned local stdio
 #     graphify.serve MCP server (launched via `/usr/bin/env -i` and `python -I`
 #     so GEMINI_API_KEY never reaches it), clamped via includeTools/excludeTools
-#     to the 7 read-only graph tools (blocking list_prs, get_pr_impact,
-#     triage_prs).
+#     and matching `tools.core` `mcp_graphify_*` FQNs to the 7 read-only graph
+#     tools (blocking list_prs, get_pr_impact, triage_prs).
 #
 # ENG-7654 / LAB-8389 graphify: fail-open fetch of the caller's
 # graphify-graph.yml artifact (same fetch-review-graph action as
@@ -694,24 +698,35 @@ jobs:
           settings_path, args_raw = sys.argv[1:3]
           with open(settings_path, encoding="utf-8") as fh:
               data = json.load(fh)
+          allowed = [
+              "query_graph",
+              "get_node",
+              "get_neighbors",
+              "get_community",
+              "god_nodes",
+              "graph_stats",
+              "shortest_path",
+          ]
           data["mcpServers"] = {
               "graphify": {
                   "command": "/usr/bin/env",
                   "args": json.loads(args_raw),
                   "timeout": 60000,
                   "trust": True,
-                  "includeTools": [
-                      "query_graph",
-                      "get_node",
-                      "get_neighbors",
-                      "get_community",
-                      "god_nodes",
-                      "graph_stats",
-                      "shortest_path",
-                  ],
+                  "includeTools": allowed,
                   "excludeTools": ["list_prs", "get_pr_impact", "triage_prs"],
               }
           }
+          # gemini-cli 0.68.0 emits wildcard DENY at priority 4.24 whenever
+          # tools.core is non-empty, outranking mcpServers.graphify.trust (4.20).
+          # Appending the 7 exact mcp_graphify_* FQNs to tools.core admits them
+          # at 4.25 (> 4.24 > 4.20) while staying below tools.exclude (4.40) and
+          # ci-review-deny.toml (4.999), preserving strict default-deny allowlisting.
+          core = data.setdefault("tools", {}).setdefault("core", [])
+          for tool in allowed:
+              fqn = f"mcp_graphify_{tool}"
+              if fqn not in core:
+                  core.append(fqn)
           with open(settings_path, "w", encoding="utf-8") as fh:
               json.dump(data, fh, indent=2)
               fh.write("\n")
