@@ -34,6 +34,7 @@ on:
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/version-check-pin-only.test.sh'
       - 'test/repin_public_workflows_test.py'
       - 'scripts/repin_public_workflows.py'
       - 'test/smoke-graphify-mcp.sh'
@@ -66,6 +67,7 @@ on:
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/version-check-pin-only.test.sh'
       - 'test/repin_public_workflows_test.py'
       - 'scripts/repin_public_workflows.py'
       - 'test/smoke-graphify-mcp.sh'
@@ -170,6 +172,9 @@ jobs:
 
       - name: Unit-test the Linear issue id check (LAB-4594)
         run: bash test/linear-id-required.test.sh
+
+      - name: Unit-test version-check pin-only exemption (LAB-8464)
+        run: bash test/version-check-pin-only.test.sh
 
       - name: Unit-test grouped public-workflows repin
         run: python3 test/repin_public_workflows_test.py

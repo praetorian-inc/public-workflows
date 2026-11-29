@@ -37,7 +37,17 @@ def uses(filename, sha, tail=""):
     return f"    uses: {ORG}/public-workflows/.github/workflows/{filename}@{sha}{tail}"
 
 
-def rewrite(text, *, relation="ancestor", changed=True, frozen=(), target=NEW, version=VERSION):
+def rewrite(
+    text,
+    *,
+    relation="ancestor",
+    changed=True,
+    frozen=(),
+    target=NEW,
+    version=VERSION,
+    allow_major=True,
+    source_root=None,
+):
     """Call rewrite_workflow with the relation and changed answers the case names."""
 
     def relation_fn(pin_sha, answer=relation):
@@ -54,6 +64,8 @@ def rewrite(text, *, relation="ancestor", changed=True, frozen=(), target=NEW, v
         changed_fn=changed_fn,
         relation_fn=relation_fn,
         frozen=frozen,
+        allow_major=allow_major,
+        source_root=source_root,
     )
 
 
@@ -393,6 +405,62 @@ class PinRewriteTest(unittest.TestCase):
         with self.assertRaises(repin.OptOutError):
             repin.parse_opt_out("opt_out: yes")
 
+    def test_freeze_item_at_same_indent_as_freeze_key(self):
+        cases = {
+            "column zero": "freeze:\n- ci.yml\n",
+            "indented key": "  freeze:\n  - ci.yml\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                parsed = repin.parse_opt_out(text)
+                self.assertFalse(parsed.freeze_all)
+                self.assertEqual(parsed.freeze, frozenset({"ci.yml"}))
+
+    def test_cross_major_pin_is_not_rewritten_unless_allowed(self):
+        tmp, repo = init_repo()
+        self.addCleanup(tmp.cleanup)
+        pin = commit_files(repo, {".github/workflows/ci.yml": "before-v3\n"}, "before v3")
+        commit_files(repo, {".github/workflows/ci.yml": "v3\n"}, "v3")
+        git(repo, "tag", "-a", "v3.0.0", "-m", "v3.0.0")
+        target = commit_files(repo, {".github/workflows/ci.yml": "v3.1\n"}, "v3.1")
+        commented = uses("ci.yml", pin, " # v2.1.0") + "\n"
+        held = rewrite(
+            commented,
+            target=target,
+            version="v3.1.0",
+            allow_major=False,
+            source_root=repo,
+        )
+        self.assertEqual(held.updated, ())
+        self.assertIn(pin, held.text)
+        self.assertNotIn(target, held.text)
+        self.assertIn("# v2.1.0", held.text)
+        self.assertIn(("ci.yml", "lower major"), held.skipped)
+
+        allowed = rewrite(
+            commented,
+            target=target,
+            version="v3.1.0",
+            allow_major=True,
+            source_root=repo,
+        )
+        self.assertEqual(allowed.updated, ("ci.yml",))
+        self.assertIn(target, allowed.text)
+        self.assertNotIn(pin, allowed.text)
+
+        uncommented = uses("ci.yml", pin) + "\n"
+        blocked = rewrite(
+            uncommented,
+            target=target,
+            version="v3.1.0",
+            allow_major=False,
+            source_root=repo,
+        )
+        self.assertEqual(blocked.updated, ())
+        self.assertEqual(blocked.text, uncommented)
+        self.assertNotIn(target, blocked.text)
+        self.assertIn(("ci.yml", "not on target major"), blocked.skipped)
+
 
 class AncestryTest(unittest.TestCase):
     def setUp(self):
@@ -462,6 +530,55 @@ class AncestryTest(unittest.TestCase):
         self.assertIn(self.second, updated.text)
         self.assertNotIn(self.first, updated.text)
 
+    def test_deleted_workflow_is_unchanged_and_local_refs_count(self):
+        pin = commit_files(
+            self.repo,
+            {
+                ".github/workflows/gone.yml": "gone\n",
+                ".github/workflows/caller.yml": "uses: ./.github/actions/setup\n",
+                ".github/actions/setup/action.yml": "v1\n",
+                ".github/workflows/reusable.yml": "uses: ./.github/workflows/called.yml\n",
+                ".github/workflows/called.yml": "called-v1\n",
+                ".github/workflows/quiet.yml": "uses: ./.github/actions/untouched\n",
+                ".github/actions/untouched/action.yml": "same\n",
+            },
+            "local refs",
+        )
+        git(self.repo, "rm", "--", ".github/workflows/gone.yml")
+        target = commit_files(
+            self.repo,
+            {
+                ".github/actions/setup/action.yml": "v2\n",
+                ".github/workflows/called.yml": "called-v2\n",
+            },
+            "change referenced locals",
+        )
+        for filename in ("caller.yml", "reusable.yml", "quiet.yml"):
+            self.assertEqual(
+                git(self.repo, "show", f"{pin}:.github/workflows/{filename}"),
+                git(self.repo, "show", f"{target}:.github/workflows/{filename}"),
+            )
+        missing = subprocess.run(
+            ["git", "-C", self.repo, "cat-file", "-e", f"{target}:.github/workflows/gone.yml"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=git_env(),
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        cases = {
+            "deleted at target": ("gone.yml", False),
+            "local action changed": ("caller.yml", True),
+            "local workflow changed": ("reusable.yml", True),
+            "local action unchanged": ("quiet.yml", False),
+        }
+        for name, (filename, expected) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    repin.workflow_file_changed(self.repo, pin, target, filename),
+                    expected,
+                )
+
 
 class DependabotTest(unittest.TestCase):
     def test_ignore_insertion(self):
@@ -503,6 +620,19 @@ class DependabotTest(unittest.TestCase):
             "    directory: /\n"
         )
         self.assertIsNone(repin.insert_dependabot_ignore(pip_only, dependency_name=GLOB))
+
+    def test_empty_ignore_list_is_replaced_with_workflows_glob(self):
+        original = (
+            "version: 2\n"
+            "updates:\n"
+            "  - package-ecosystem: github-actions\n"
+            "    directory: /\n"
+            "    ignore: []\n"
+        )
+        result = repin.insert_dependabot_ignore(original, dependency_name=GLOB)
+        self.assertIsNotNone(result)
+        self.assertNotIn("ignore: []", result)
+        self.assertIn(GLOB, result)
 
 
 class LifecycleTest(unittest.TestCase):
@@ -658,6 +788,97 @@ class LifecycleTest(unittest.TestCase):
             repin.REPIN_REF,
         )
 
+    def test_private_dot_github_name_does_not_refuse_a_changed_pin(self):
+        """A private repo named .github must not fail a caller whose path mentions it."""
+
+        def repo(name, *, private, visibility):
+            item = caller_repo(name)
+            item["private"] = private
+            item["visibility"] = visibility
+            return item
+
+        self.assertIn(".github/", self.files()[".github/workflows/one.yml"])
+        callers = [
+            repo("public-caller", private=False, visibility="public"),
+            repo("internal-caller", private=False, visibility="internal"),
+            repo("private-caller", private=True, visibility="private"),
+        ]
+        github = MemoryGitHub(self.files())
+        with contextlib.redirect_stdout(io.StringIO()):
+            results = repin.run_repin(
+                org=ORG,
+                github=github,
+                source_root=self.repo,
+                target_sha=self.target,
+                version=VERSION,
+                bot_login=BOT,
+                dry_run=True,
+                only=[item["name"] for item in callers],
+                repos=[repo(".github", private=True, visibility="private"), *callers],
+            )
+        by_repo = {result.repo: result for result in results}
+        public = by_repo[f"{ORG}/public-caller"]
+        self.assertEqual(public.status, "succeeded", public.detail)
+        self.assertIn("dry-run would create", public.detail)
+        self.assertNotIn("refusing", public.detail)
+        self.assertEqual(github.commit_calls, [])
+        self.assertEqual(github.create_calls, [])
+        self.assertEqual(github.update_calls, [])
+        self.assertEqual(github.ref_writes, [])
+        for name in ("internal-caller", "private-caller"):
+            result = by_repo[f"{ORG}/{name}"]
+            self.assertEqual(result.status, "succeeded", result.detail)
+            self.assertIn("dry-run would create", result.detail)
+            self.assertNotIn("refusing", result.detail)
+            self.assertNotIn("private repository .github", result.detail)
+
+    def test_public_print_omits_private_and_internal_names(self):
+        def named(name, *, private, visibility):
+            item = caller_repo(name)
+            item["private"] = private
+            item["visibility"] = visibility
+            return item
+
+        public_name = "open-caller"
+        private_name = "secret-vault"
+        internal_name = "staff-only"
+        github = MemoryGitHub(self.files())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            results = repin.run_repin(
+                org=ORG,
+                github=github,
+                source_root=self.repo,
+                target_sha=self.target,
+                version=VERSION,
+                bot_login=BOT,
+                dry_run=True,
+                only=None,
+                repos=[
+                    named(public_name, private=False, visibility="public"),
+                    named(private_name, private=True, visibility="private"),
+                    named(internal_name, private=False, visibility="internal"),
+                ],
+            )
+        printed = buf.getvalue()
+        summary = repin.render_summary(results, dry_run=True)
+        hidden = {}
+        for result in results:
+            if not result.public:
+                hidden[result.status] = hidden.get(result.status, 0) + 1
+        self.assertTrue(hidden)
+        self.assertEqual(github.commit_calls, [])
+        self.assertEqual(github.create_calls, [])
+        self.assertEqual(github.ref_writes, [])
+        for label, text in (("print", printed), ("summary", summary)):
+            with self.subTest(label=label):
+                self.assertIn(public_name, text)
+                self.assertNotIn(private_name, text)
+                self.assertNotIn(internal_name, text)
+                self.assertIn("private repositories:", text)
+                for status, count in hidden.items():
+                    self.assertIn(f"{status}={count}", text)
+
 
 class PublicTextTest(unittest.TestCase):
     def test_rendered_text_has_no_linear_id_and_checker_flags_private_names(self):
@@ -711,6 +932,15 @@ class TagClassificationTest(unittest.TestCase):
             repin.classify_release(self.repo, "not-a-tag", allow_major=False, strict=True)
         with self.assertRaises(repin.TagSkip):
             repin.classify_release(self.repo, "not-a-tag", allow_major=False, strict=False)
+
+    def test_annotated_tag_off_main_is_skipped(self):
+        git(self.repo, "checkout", "-b", "side")
+        commit_files(self.repo, {".github/workflows/ci.yml": "side\n"}, "side")
+        git(self.repo, "tag", "-a", "v1.0.1", "-m", "v1.0.1")
+        git(self.repo, "checkout", "main")
+        with self.assertRaises(repin.TagSkip) as caught:
+            repin.classify_release(self.repo, "v1.0.1", allow_major=False, strict=False)
+        self.assertIn("not contained in main", str(caught.exception))
 
 
 class SourceGuardTest(unittest.TestCase):

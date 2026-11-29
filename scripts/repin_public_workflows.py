@@ -210,6 +210,7 @@ class RepoResult:
     repo: str
     status: str
     detail: str
+    public: bool = True
 
 
 def _indent(line: str) -> int:
@@ -307,7 +308,29 @@ def previous_stable_version(source_root: str, version: Version) -> Version | Non
     return best
 
 
-def classify_release(source_root: str, tag: str, *, allow_major: bool, strict: bool) -> Release:
+def _branch_tip(source_root: str, branch: str) -> str | None:
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
+        proc = _git(source_root, "rev-parse", "--verify", ref)
+        if proc.returncode == 0:
+            return proc.stdout.strip().lower()
+    return None
+
+
+def _on_default_branch(source_root: str, sha: str, branch: str) -> bool:
+    tip = _branch_tip(source_root, branch)
+    if tip is None:
+        return False
+    return sha == tip or _is_ancestor(source_root, sha, tip)
+
+
+def classify_release(
+    source_root: str,
+    tag: str,
+    *,
+    allow_major: bool,
+    strict: bool,
+    default_branch: str = "main",
+) -> Release:
     name = tag.strip()
     if name.startswith("refs/tags/"):
         name = name[len("refs/tags/") :]
@@ -324,6 +347,9 @@ def classify_release(source_root: str, tag: str, *, allow_major: bool, strict: b
     if kind != "tag":
         raise TagSkip(f"lightweight tag {name}")
     sha = _peel(source_root, name)
+    if not _on_default_branch(source_root, sha, default_branch):
+        message = f"tag {name} is not contained in {default_branch}"
+        raise TagError(message) if strict else TagSkip(message)
     previous = previous_stable_version(source_root, parsed)
     if previous is not None and parsed.major > previous.major and not allow_major:
         raise TagSkip(f"major bump {previous} -> {parsed}")
@@ -354,19 +380,52 @@ def commit_relation(source_root: str, pin_sha: str, target_sha: str) -> str:
     return "diverged"
 
 
-def workflow_file_changed(source_root: str, pin_sha: str, target_sha: str, filename: str) -> bool:
-    proc = _git(
-        source_root,
-        "diff",
-        "--name-only",
-        pin_sha,
-        target_sha,
-        "--",
-        f".github/workflows/{filename}",
-    )
+_LOCAL_WORKFLOW_USES = re.compile(
+    r"uses:\s*['\"]?(?:\./)?(\.github/workflows/[^\s'\"#@]+\.ya?ml)"
+)
+_LOCAL_ACTION_PATH = re.compile(r"(?:_pw/)?(\.github/actions/[A-Za-z0-9_./-]+)")
+
+
+def _show_file(source_root: str, sha: str, path: str) -> str | None:
+    proc = _git(source_root, "show", f"{sha}:{path}")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _paths_changed(source_root: str, pin_sha: str, target_sha: str, paths: list[str]) -> bool:
+    if not paths:
+        return False
+    proc = _git(source_root, "diff", "--name-only", pin_sha, target_sha, "--", *paths)
     if proc.returncode != 0:
         return False
     return bool(proc.stdout.strip())
+
+
+def _referenced_local_paths(text: str) -> list[str]:
+    paths: list[str] = []
+    for match in _LOCAL_WORKFLOW_USES.finditer(text):
+        paths.append(match.group(1).rstrip("'\""))
+    for match in _LOCAL_ACTION_PATH.finditer(text):
+        path = match.group(1).rstrip("'\".,)")
+        if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def workflow_file_changed(source_root: str, pin_sha: str, target_sha: str, filename: str) -> bool:
+    path = f".github/workflows/{filename}"
+    target_text = _show_file(source_root, target_sha, path)
+    if target_text is None:
+        return False
+    if _paths_changed(source_root, pin_sha, target_sha, [path]):
+        return True
+    return _paths_changed(
+        source_root,
+        pin_sha,
+        target_sha,
+        _referenced_local_paths(target_text),
+    )
 
 
 def _has_pull_request_token(value: str) -> bool:
@@ -478,7 +537,10 @@ def _with_for_uses(lines: list[str], index: int) -> dict[str, str]:
     return {}
 
 
-def _ts_ci_blocked(with_map: dict[str, str]) -> bool:
+_PRIVATE_DEPS_WORKFLOWS = frozenset({"ts-ci.yml", "ts-release.yml"})
+
+
+def _blank_private_deps(with_map: dict[str, str]) -> bool:
     if "enable-private-deps" not in with_map:
         return False
     if not _is_true(with_map["enable-private-deps"]):
@@ -526,6 +588,54 @@ def _replace_pin_line(match: re.Match[str], sha: str, version: str) -> str:
     )
 
 
+def _comment_version(rest: str) -> Version | None:
+    _before, comment = _split_comment(rest)
+    if comment is None:
+        return None
+    body = comment.lstrip()
+    if not body:
+        return None
+    token = body.split(None, 1)[0]
+    if not _VERSION_TOKEN.match(token):
+        return None
+    return Version.parse(token)
+
+
+def _major_pin_block(
+    source_root: str | None,
+    pin_sha: str,
+    rest: str,
+    version: str,
+    allow_major: bool,
+) -> str | None:
+    """Skip a cross-major pin move unless the caller allowed it.
+
+    An uncommented pin may move only when it is already a descendant of the
+    target major's annotated ``vN.0.0`` tag, or that tag is absent and the
+    caller set allow-major. ``allow_major`` defaults to true for direct
+    ``process_repo`` callers so the existing tagless checkout tests still
+    update uncommented pins; the CLI passes the real flag and defaults to false.
+    """
+    if allow_major or source_root is None:
+        return None
+    target = Version.parse(version)
+    if target is None:
+        return None
+    commented = _comment_version(rest)
+    if commented is not None:
+        if commented.major < target.major:
+            return "lower major"
+        return None
+    baseline_name = f"v{target.major}.0.0"
+    if _tag_type(source_root, baseline_name) != "tag":
+        return "target major tag missing"
+    baseline = _peel(source_root, baseline_name)
+    relation = commit_relation(source_root, pin_sha, baseline)
+    if relation in {"descendant", "same"}:
+        return None
+    return "not on target major"
+
+
 def _pin_skip_reason(
     filename: str,
     pin_sha: str,
@@ -536,6 +646,10 @@ def _pin_skip_reason(
     frozen: frozenset[str],
     triggers_pr: bool,
     with_map: dict[str, str],
+    rest: str = "",
+    version: str = "",
+    allow_major: bool = True,
+    source_root: str | None = None,
 ) -> str | None:
     if filename in OIDC_WORKFLOWS:
         return "oidc"
@@ -543,8 +657,11 @@ def _pin_skip_reason(
         return "freeze"
     if filename == "version-bump.yml" and triggers_pr:
         return "version-bump pull_request"
-    if filename == "ts-ci.yml" and _ts_ci_blocked(with_map):
-        return "ts-ci private-deps"
+    if filename in _PRIVATE_DEPS_WORKFLOWS and _blank_private_deps(with_map):
+        return "private-deps"
+    major_block = _major_pin_block(source_root, pin_sha, rest, version, allow_major)
+    if major_block:
+        return major_block
     if pin_sha.lower() == target_sha.lower():
         return "unchanged"
     relation = relation_fn(pin_sha)
@@ -570,6 +687,8 @@ def rewrite_workflow(
     changed_fn,
     relation_fn,
     frozen=(),
+    allow_major: bool = True,
+    source_root: str | None = None,
 ) -> RewriteResult:
     frozen_set = frozenset(frozen)
     lines = text.splitlines()
@@ -595,6 +714,10 @@ def rewrite_workflow(
             frozen=frozen_set,
             triggers_pr=triggers_pr,
             with_map=_with_for_uses(lines, index),
+            rest=match.group("rest"),
+            version=version,
+            allow_major=allow_major,
+            source_root=source_root,
         )
         if reason:
             skipped.append((filename, reason))
@@ -623,7 +746,7 @@ def parse_opt_out(text: str | None) -> OptOut:
         if not code.strip():
             continue
         indent = _indent(line)
-        if in_freeze and indent > freeze_indent and code.strip().startswith("-"):
+        if in_freeze and indent >= freeze_indent and code.strip().startswith("-"):
             item = _unquote(code.strip()[1:].strip())
             if item:
                 freeze.append(item)
@@ -678,7 +801,7 @@ def _github_actions_spans(lines: list[str]) -> list[tuple[int, int]]:
         if not code.strip():
             continue
         indent = _indent(lines[index])
-        if indent <= updates_indent:
+        if indent < updates_indent:
             break
         if code.lstrip().startswith("-"):
             if item_indent is None:
@@ -690,7 +813,12 @@ def _github_actions_spans(lines: list[str]) -> list[tuple[int, int]]:
         end = item_starts[number + 1] if number + 1 < len(item_starts) else len(lines)
         for index in range(start + 1, end):
             code = _code_line(lines[index])
-            if code.strip() and _indent(lines[index]) <= updates_indent:
+            if not code.strip():
+                continue
+            indent = _indent(lines[index])
+            if indent < updates_indent or (
+                indent == updates_indent and not code.lstrip().startswith("-")
+            ):
                 end = index
                 break
         if _block_is_github_actions(lines, start, end):
@@ -746,7 +874,7 @@ def insert_dependabot_ignore(text: str, *, dependency_name: str) -> str | None:
     spans = _github_actions_spans(lines)
     if not spans:
         return None
-    inserts: list[tuple[int, list[str]]] = []
+    edits: list[tuple[int, int, list[str]]] = []
     for start, end in spans:
         if dependency_name in _ignore_names(lines, start, end):
             continue
@@ -754,9 +882,10 @@ def insert_dependabot_ignore(text: str, *, dependency_name: str) -> str | None:
         if region is None:
             key_indent = _key_indent(lines[start])
             pad = " " * key_indent
-            inserts.append(
+            edits.append(
                 (
                     end,
+                    0,
                     [
                         f"{pad}ignore:",
                         f'{pad}  - dependency-name: "{dependency_name}"',
@@ -764,23 +893,38 @@ def insert_dependabot_ignore(text: str, *, dependency_name: str) -> str | None:
                 )
             )
             continue
-        _ignore_at, region_end, key_indent = region
+        ignore_at, region_end, key_indent = region
+        ignore_code = _code_line(lines[ignore_at]).strip()
+        pad = " " * key_indent
+        if re.match(r"ignore\s*:\s*\[\s*\]\s*$", ignore_code):
+            edits.append(
+                (
+                    ignore_at,
+                    1,
+                    [
+                        f"{pad}ignore:",
+                        f'{pad}  - dependency-name: "{dependency_name}"',
+                    ],
+                )
+            )
+            continue
         item_indent = key_indent + 2
-        for index in range(region[0] + 1, region_end):
+        for index in range(ignore_at + 1, region_end):
             code = _code_line(lines[index])
             if code.lstrip().startswith("-"):
                 item_indent = _indent(lines[index])
                 break
-        inserts.append(
+        edits.append(
             (
                 region_end,
+                0,
                 [" " * item_indent + f'- dependency-name: "{dependency_name}"'],
             )
         )
-    if not inserts:
+    if not edits:
         return text
-    for at, new_lines in reversed(inserts):
-        lines[at:at] = new_lines
+    for at, delete_count, new_lines in reversed(edits):
+        lines[at : at + delete_count] = new_lines
     newline = "\r\n" if "\r\n" in text else "\n"
     rewritten = newline.join(lines)
     if text.endswith(("\n", "\r\n")):
@@ -887,6 +1031,17 @@ def _default_runner(args: list[str], input_text: str | None = None) -> subproces
     )
 
 
+def _ref_object_sha(data) -> str | None:
+    """A git ref lookup that matches a prefix returns a JSON array, not one object."""
+    if not isinstance(data, dict):
+        return None
+    obj = data.get("object")
+    if not isinstance(obj, dict):
+        return None
+    sha = obj.get("sha")
+    return sha if isinstance(sha, str) else None
+
+
 class GhGitHub:
     """GitHub operations through ``gh api``. The runner is replaceable in tests."""
 
@@ -969,9 +1124,14 @@ class GhGitHub:
             return base64.b64decode(content).decode("utf-8")
         return content
 
-    def branch_sha(self, full_name: str, branch: str) -> str:
-        data = self._api("GET", f"repos/{full_name}/git/ref/heads/{quote(branch, safe='/')}")
-        return data["object"]["sha"]
+    def branch_sha(self, full_name: str, branch: str) -> str | None:
+        try:
+            data = self._api("GET", f"repos/{full_name}/git/ref/heads/{quote(branch, safe='/')}")
+        except GitHubError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return _ref_object_sha(data)
 
     def ref_sha(self, full_name: str, branch: str) -> str | None:
         try:
@@ -980,7 +1140,7 @@ class GhGitHub:
             if exc.status == 404:
                 return None
             raise
-        return data["object"]["sha"]
+        return _ref_object_sha(data)
 
     def compare(self, full_name: str, base: str, head: str) -> dict:
         data = self._api(
@@ -1207,13 +1367,20 @@ def _close_pin_only_dependabot(
     return None
 
 
-def _apply_commit(github, repo: dict, files: dict[str, str], message: str, *, force: bool) -> None:
-    parent = github.branch_sha(repo["full_name"], repo.get("default_branch") or "main")
+def _apply_commit(
+    github,
+    repo: dict,
+    files: dict[str, str],
+    message: str,
+    *,
+    force: bool,
+    parent_sha: str,
+) -> None:
     github.commit_files(
         repo["full_name"],
         branch=REPIN_BRANCH,
         default_branch=repo.get("default_branch") or "main",
-        parent_sha=parent,
+        parent_sha=parent_sha,
         files=files,
         message=message,
         force=force,
@@ -1231,26 +1398,35 @@ def process_repo(
     bot_login: str,
     dry_run: bool,
     private_names,
+    allow_major: bool = True,
 ) -> RepoResult:
     full = repo.get("full_name") or f"{org}/{repo.get('name', '')}"
+    public = _is_public_repo(repo)
+
+    def finish(status: str, detail: str) -> RepoResult:
+        return RepoResult(full, status, detail, public)
+
     reason = _excluded(repo)
     if reason:
-        return RepoResult(full, "skipped", reason)
+        return finish("skipped", reason)
     default_branch = repo.get("default_branch") or "main"
     try:
-        names = github.list_workflows(full, default_branch)
+        parent_sha = github.branch_sha(full, default_branch)
+        if not isinstance(parent_sha, str) or not parent_sha:
+            return finish("skipped", "default branch ref missing")
+        names = github.list_workflows(full, parent_sha)
         if names is None:
-            return RepoResult(full, "skipped", "no workflow directory")
-        opt = parse_opt_out(github.get_file(full, ".github/repin-public-workflows.yml", default_branch))
+            return finish("skipped", "no workflow directory")
+        opt = parse_opt_out(github.get_file(full, ".github/repin-public-workflows.yml", parent_sha))
         if opt.freeze_all:
-            return RepoResult(full, "skipped", "opt_out")
+            return finish("skipped", "opt_out")
         updates: dict[str, str] = {}
         updated_names: list[str] = []
         for name in names:
             if not name.endswith((".yml", ".yaml")):
                 continue
             path = f".github/workflows/{name}"
-            text = github.get_file(full, path, default_branch)
+            text = github.get_file(full, path, parent_sha)
             if text is None:
                 continue
             rewritten = rewrite_workflow(
@@ -1265,13 +1441,15 @@ def process_repo(
                     root, pin_sha, target
                 ),
                 frozen=opt.freeze,
+                allow_major=allow_major,
+                source_root=source_root,
             )
             if rewritten.updated and rewritten.text != text:
                 updates[path] = rewritten.text
                 updated_names.extend(rewritten.updated)
         if not updated_names:
-            return RepoResult(full, "skipped", "no pin changes")
-        dependabot = github.get_file(full, ".github/dependabot.yml", default_branch)
+            return finish("skipped", "no pin changes")
+        dependabot = github.get_file(full, ".github/dependabot.yml", parent_sha)
         if dependabot is not None:
             edited = insert_dependabot_ignore(
                 dependabot,
@@ -1289,7 +1467,7 @@ def process_repo(
                 private_names,
             )
             if violation:
-                return RepoResult(full, "failed", f"refusing unsafe text: {violation}")
+                return finish("failed", "refusing unsafe text")
         head = f"{org}:{REPIN_BRANCH}"
         open_prs = github.find_prs(full, head, "open")
         if open_prs:
@@ -1307,12 +1485,13 @@ def process_repo(
                 dry_run=dry_run,
                 org=org,
                 private_names=private_names,
+                parent_sha=parent_sha,
             )
         closed = [pr for pr in github.find_prs(full, head, "closed") if not pr.get("merged")]
         if closed:
             recorded = parse_marker(closed[0].get("body") or "")
             if recorded is None or not _version_newer(version, recorded[0]):
-                return RepoResult(full, "skipped", "closed pull request at this version")
+                return finish("skipped", "closed pull request at this version")
         return _sync_existing(
             repo,
             github,
@@ -1327,15 +1506,16 @@ def process_repo(
             dry_run=dry_run,
             org=org,
             private_names=private_names,
+            parent_sha=parent_sha,
         )
     except OptOutError as exc:
-        return RepoResult(full, "failed", str(exc))
+        return finish("failed", str(exc))
     except RefusedRef as exc:
-        return RepoResult(full, "failed", f"refused ref {exc}")
+        return finish("failed", f"refused ref {exc}")
     except GitHubError as exc:
-        return RepoResult(full, "failed", f"HTTP {exc.status}: {_redact(exc.message)}")
+        return finish("failed", f"HTTP {exc.status}: {_redact(exc.message)}")
     except Exception as exc:  # one repository must not stop the others
-        return RepoResult(full, "failed", f"{type(exc).__name__}: {exc}")
+        return finish("failed", f"{type(exc).__name__}: {exc}")
 
 
 def _sync_existing(
@@ -1353,8 +1533,10 @@ def _sync_existing(
     dry_run: bool,
     org: str,
     private_names,
+    parent_sha: str,
 ) -> RepoResult:
     full = repo["full_name"]
+    public = _is_public_repo(repo)
     default_branch = repo.get("default_branch") or "main"
     existing = github.ref_sha(full, REPIN_BRANCH)
     if open_pr is not None or existing is not None:
@@ -1365,11 +1547,21 @@ def _sync_existing(
                 raise
             compare = {"commits": [], "truncated": False}
         if _foreign(compare, bot_login):
-            return RepoResult(full, "paused", "foreign commits on chore/repin-public-workflows")
+            return RepoResult(full, "paused", "foreign commits on chore/repin-public-workflows", public)
     if dry_run:
         verb = "update" if open_pr else "create"
-        return RepoResult(full, "succeeded", f"dry-run would {verb} {detail}")
-    _apply_commit(github, repo, files, message, force=existing is not None)
+        return RepoResult(full, "succeeded", f"dry-run would {verb} {detail}", public)
+    tip = github.branch_sha(full, default_branch)
+    if tip != parent_sha:
+        return RepoResult(full, "failed", "default branch moved before write", public)
+    _apply_commit(
+        github,
+        repo,
+        files,
+        message,
+        force=existing is not None,
+        parent_sha=parent_sha,
+    )
     if open_pr is not None:
         github.update_pr(full, open_pr["number"], title=title, body=body)
     elif create:
@@ -1383,7 +1575,7 @@ def _sync_existing(
     )
     if note:
         detail = f"{detail}; {note}"
-    return RepoResult(full, "succeeded", detail)
+    return RepoResult(full, "succeeded", detail, public)
 
 
 def run_repin(
@@ -1398,6 +1590,7 @@ def run_repin(
     only,
     repos=None,
     github_for=None,
+    allow_major: bool = True,
 ) -> list[RepoResult]:
     only_set = {name.strip() for name in only if name and name.strip()} if only else set()
     full_list = list(repos) if repos is not None else github.list_repos(org)
@@ -1420,16 +1613,33 @@ def run_repin(
             bot_login=bot_login,
             dry_run=dry_run,
             private_names=private_names,
+            allow_major=allow_major,
         )
-        print(f"{result.repo}  {result.status}  {result.detail}")
         results.append(result)
+    _print_results(results)
     return results
+
+
+def _print_results(results: list[RepoResult]) -> None:
+    counts = {"succeeded": 0, "skipped": 0, "paused": 0, "failed": 0}
+    for result in results:
+        if result.public:
+            print(f"{result.repo}  {result.status}  {result.detail}")
+        else:
+            counts[result.status] = counts.get(result.status, 0) + 1
+    parts = [f"{status}={count}" for status, count in counts.items() if count]
+    if parts:
+        print("private repositories: " + " ".join(parts))
 
 
 def render_summary(results: list[RepoResult], *, dry_run: bool = False) -> str:
     groups = {"succeeded": [], "skipped": [], "paused": [], "failed": []}
+    hidden = {"succeeded": 0, "skipped": 0, "paused": 0, "failed": 0}
     for result in results:
-        groups.setdefault(result.status, []).append(result)
+        if result.public:
+            groups.setdefault(result.status, []).append(result)
+        else:
+            hidden[result.status] = hidden.get(result.status, 0) + 1
     lines = ["## public-workflows repin", ""]
     if dry_run:
         lines.extend(["Dry run: no refs, commits, or pull requests were written.", ""])
@@ -1445,6 +1655,10 @@ def render_summary(results: list[RepoResult], *, dry_run: bool = False) -> str:
         else:
             for result in groups[status]:
                 lines.append(f"- {result.repo} — {result.detail}")
+        lines.append("")
+    parts = [f"{status}={count}" for status, count in hidden.items() if count]
+    if parts:
+        lines.append("private repositories: " + " ".join(parts))
         lines.append("")
     return "\n".join(lines)
 
@@ -1508,6 +1722,7 @@ def main(argv: list[str] | None = None, *, env: dict[str, str] | None = None, gi
             bot_login=args.bot_login,
             dry_run=dry_run,
             only=only,
+            allow_major=allow_major,
         )
     except GitHubError as exc:
         print(f"error: HTTP {exc.status}: {_redact(exc.message)}", file=sys.stderr)

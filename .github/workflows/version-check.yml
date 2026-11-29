@@ -45,10 +45,15 @@ jobs:
           persist-credentials: false
 
       - name: Check version was bumped
+        env:
+          # Caller's pull_request author. An absent login is not an exemption.
+          # Passed through env:, never interpolated into the script.
+          AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          # A grouped public-workflows repin touches only workflow pins, the
-          # Dependabot ignore, and the caller opt-out file. That diff does not
-          # bump plugin.json. Any other path keeps the check below.
+          # Only a praetorian-ci-repin[bot] pull request whose diff touches
+          # only workflow pins, the Dependabot ignore, and the caller opt-out
+          # file skips the plugin.json bump. Any other author, any other path,
+          # or an empty diff keeps the check below.
           allow=1
           changed=$(git diff --name-only origin/main...HEAD)
           if [ -z "$changed" ]; then
@@ -71,7 +76,8 @@ jobs:
             fi
             allow=0
           done
-          if [ "$allow" -eq 1 ]; then
+          # Quoted: unquoted [bot] is a glob, not the login.
+          if [ "$allow" -eq 1 ] && [ "${AUTHOR:-}" = "praetorian-ci-repin[bot]" ]; then
             echo "Repin-only diff; plugin.json version bump not required."
             exit 0
           fi
