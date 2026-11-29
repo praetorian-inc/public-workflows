@@ -8,6 +8,8 @@ set -uo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WF="$REPO_ROOT/.github/workflows/gemini-code.yml"
+# shellcheck source=test/graphify-mcp-test-helpers.sh
+. "$REPO_ROOT/test/graphify-mcp-test-helpers.sh"
 
 PASS=0
 FAIL=0
@@ -109,10 +111,11 @@ else
   bad "policy-engine deny file" "no ci-review-deny.toml"
 fi
 
-DENY="$(awk '/ci-review-deny.toml/,/^[[:space:]]*EOF$/' "$WF")"
-if printf '%s\n' "$DENY" | grep -F -q 'decision = "deny"' \
-  && printf '%s\n' "$DENY" | grep -F -q 'write_file' \
-  && printf '%s\n' "$DENY" | grep -F -q 'run_shell_command'; then
+DENY="$(extract_gemini_ci_deny_policy "$WF")"
+if [ -n "$DENY" ] \
+  && grep -F -q 'decision = "deny"' <<<"$DENY" \
+  && grep -F -q 'write_file' <<<"$DENY" \
+  && grep -F -q 'run_shell_command' <<<"$DENY"; then
   ok "deny policy denies shell, write, and web tools"
 else
   bad "deny policy denies shell, write, and web tools" "deny=$DENY"

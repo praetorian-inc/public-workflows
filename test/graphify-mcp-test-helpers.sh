@@ -108,6 +108,16 @@ extract_gemini_settings_injector() {
     '
 }
 
+# Extract the ci-review-deny.toml heredoc from gemini-code.yml, anchored strictly
+# on its heredoc opener so comments mentioning ci-review-deny.toml never match.
+extract_gemini_ci_deny_policy() {
+  awk -v start='cat > "${HOME}/.gemini/policies/ci-review-deny.toml" <<'\''EOF'\''' '
+    index($0, start) { on = 1; next }
+    on && /^[[:space:]]*EOF$/ { exit }
+    on { sub(/^          /, ""); print }
+  ' "$1"
+}
+
 # Extract the Python TOML config writer from codex-code.yml's Configure graphify step.
 extract_codex_config_writer() {
   awk '/- name: Configure graphify MCP server and reset query log/ { in_step=1; next } in_step && /- name: / { exit } in_step { print }' "$1" |

@@ -325,12 +325,7 @@ mkdir -p -- "$T/gemini-home/.gemini/policies" "$T/npm-gemini"
 chmod 0700 "$T/gemini-home" "$T/gemini-home/.gemini" "$T/gemini-home/.gemini/policies"
 extract_gemini_base_settings "$GEMINI_WF" > "$T/gemini-settings.json"
 extract_gemini_settings_injector "$GEMINI_WF" > "$T/gemini-inject.py"
-# Anchor strictly on the heredoc opener so comments mentioning ci-review-deny.toml never match.
-awk -v start='cat > "${HOME}/.gemini/policies/ci-review-deny.toml" <<'\''EOF'\''' '
-  index($0, start) { on = 1; next }
-  on && /^[[:space:]]*EOF$/ { exit }
-  on { sub(/^          /, ""); print }
-' "$GEMINI_WF" > "$T/gemini-home/.gemini/policies/ci-review-deny.toml"
+extract_gemini_ci_deny_policy "$GEMINI_WF" > "$T/gemini-home/.gemini/policies/ci-review-deny.toml"
 
 for f in "$T/gemini-settings.json" "$T/gemini-inject.py" "$T/gemini-home/.gemini/policies/ci-review-deny.toml"; do
   if [ ! -s "$f" ]; then
