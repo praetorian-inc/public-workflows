@@ -360,9 +360,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           REVIEW_EXCLUDE_PATHSPECS: ${{ inputs.review_exclude_pathspecs }}
         run: |
           set -euo pipefail
@@ -497,6 +494,28 @@ jobs:
               return text.replace("<!--", "").replace("-->", "").replace("<", "").replace(">", "")
 
 
+          def load_event_pr():
+              ev_path = os.environ.get("GITHUB_EVENT_PATH", "")
+              if not ev_path or not os.path.isfile(ev_path):
+                  return {}
+              try:
+                  with open(ev_path, "r", encoding="utf-8") as fh:
+                      ev = json.load(fh)
+              except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                  return {}
+              pr = ev.get("pull_request") if isinstance(ev, dict) else None
+              return pr if isinstance(pr, dict) else {}
+
+
+          def event_author_login(ev_pr):
+              ev_user = ev_pr.get("user")
+              return (
+                  ev_user.get("login", "")
+                  if isinstance(ev_user, dict) and isinstance(ev_user.get("login"), str)
+                  else ""
+              )
+
+
           raw_path = os.environ.get("RAW_META", "")
           meta = None
           if raw_path and os.path.isfile(raw_path):
@@ -511,10 +530,11 @@ jobs:
           if meta is None:
               if raw_path and os.path.isfile(raw_path):
                   print("::warning::PR metadata from gh pr view was invalid JSON; falling back to event payload fields.")
-              author_login = os.environ.get("PR_AUTHOR", "")
+              ev_pr = load_event_pr()
+              author_login = event_author_login(ev_pr)
               out = {
-                  "title": sanitize_text(os.environ.get("PR_TITLE", "")),
-                  "body": sanitize_text(os.environ.get("PR_BODY", "")),
+                  "title": sanitize_text(ev_pr.get("title", "")),
+                  "body": sanitize_text(ev_pr.get("body", "")),
                   "author": {"login": sanitize_text(author_login)},
                   "changedFiles": None,
                   "additions": None,
@@ -522,11 +542,10 @@ jobs:
               }
           else:
               author = meta.get("author")
-              author_login = (
-                  author.get("login", "")
-                  if isinstance(author, dict) and isinstance(author.get("login"), str)
-                  else os.environ.get("PR_AUTHOR", "")
-              )
+              if isinstance(author, dict) and isinstance(author.get("login"), str):
+                  author_login = author.get("login", "")
+              else:
+                  author_login = event_author_login(load_event_pr())
               out = {
                   "title": sanitize_text(meta.get("title", "")),
                   "body": sanitize_text(meta.get("body", "")),

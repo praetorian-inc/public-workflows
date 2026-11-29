@@ -122,6 +122,46 @@ check(
     fv_self,
 )
 
+# Self-check workflow_contract.evaluate (precedence, GHA equality, implicit success(), fail-closed ExprError)
+for expr, ctx_v, want in (
+    ("true || false && false", _ctx(), True),
+    ("!'a' == true", _ctx(), False),
+    ("!('a' == true)", _ctx(), True),
+    ("'True' == 'true'", _ctx(), True),
+    ("'true' == true", _ctx(), False),
+    ("null == ''", _ctx(), True),
+    ("false == '  '", _ctx(), True),
+    ("null == false", _ctx(), True),
+    ("'it''s' == 'it''s'", _ctx(), True),
+    ("true", _ctx(ok=False), False),
+    ("always() && true", _ctx(ok=False), True),
+):
+    check_if(f"workflow_contract.evaluate: {expr} (ok={ctx_v['success()']})", expr, ctx_v, want)
+for lbl, expr, ctx_v in (
+    ("unsupported function", "contains('a','a')", _ctx()),
+    ("unsupported context", "env.FOO", _ctx()),
+    ("missing status key", "true", {}),
+    ("trailing tokens", "true false", _ctx()),
+):
+    raised = False
+    try:
+        evaluate(expr, ctx_v)
+    except ExprError:
+        raised = True
+    check(f"workflow_contract.evaluate rejects {lbl} ({expr}) with ExprError", raised, "ExprError", "no error")
+
+# Build review context env omits PR_BODY/PR_TITLE/PR_AUTHOR (reads GITHUB_EVENT_PATH instead)
+ctx_step = find_step(review_steps, name="Build review context (PR diff + changed files)")
+ctx_env = (ctx_step or {}).get("env") or {}
+check(
+    "Build review context env omits PR_BODY/PR_TITLE/PR_AUTHOR and github.event.pull_request.body",
+    isinstance(ctx_step, dict)
+    and not ({"PR_BODY", "PR_TITLE", "PR_AUTHOR"} & set(ctx_env.keys()))
+    and "github.event.pull_request.body" not in yaml.safe_dump(ctx_env),
+    "absent",
+    sorted(ctx_env.keys()),
+)
+
 # Tokenized claude_args & inputs on every anthropics/claude-code-action step
 action_entries = claude_code_action_steps(wf)
 check("claude-code-action has claude-review and claude-review-retry steps", [sid for sid, _, _ in action_entries] == ["claude-review", "claude-review-retry"])
@@ -462,7 +502,7 @@ fail_cases=(
   "is_error string false|[$INIT,{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":\"false\",\"result\":\"$CANARY\"}]|"
   "subtype error_max_turns|[$INIT,{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":false,\"result\":\"$CANARY\"}]|subtype=error_max_turns"
   "subtype error_during_execution|[$INIT,{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"$CANARY\"}]|subtype=error_during_execution"
-  "unrecognized subtype with injection|[$INIT,{\"type\":\"result\",\"subtype\":\"bad\\n::error::$CANARY\",\"is_error\":false,\"result\":\"$CANARY\"}]|subtype=unrecognized"
+  "unrecognized subtype with workflow command|[$INIT,{\"type\":\"result\",\"subtype\":\"bad\\n::error::$CANARY\",\"is_error\":false,\"result\":\"$CANARY\"}]|subtype=unrecognized"
   "result stop_reason refusal on success|[$INIT,{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"stop_reason\":\"refusal\",\"result\":\"$CANARY\"}]|"
   "session-ending system refusal before result|[$INIT,$SYS_REFUSAL,{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$CANARY\"}]|"
   "session-ending main assistant refusal before result|[$INIT,$ASST_REFUSAL,{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$CANARY\"}]|"
@@ -586,6 +626,22 @@ run_extract "$WORKDIR/ex-trunc-utf8.json" MAX_CHARS=500 MAX_BYTES=119
 res="$(python3 -B -c 'import pathlib,sys; N="\n\n---\n*Review truncated to fit the GitHub PR review size limit.*"; r=pathlib.Path(sys.argv[1]).read_bytes(); t=r.decode("utf-8","strict"); print("OK" if "\ufffd" not in t and len(r)<=119 and len(t)<=500 and t.endswith(N) and t[:-len(N)]=="\U0001f600"*13 else f"FAIL b={len(r)} c={len(t)}")' "$EXTRACT_OUT" 2>&1)"
 if [ "$EXTRACT_RC" -eq 0 ] && [ "$res" = "OK" ]; then ok "truncation: multi-byte UTF-8 > MAX_BYTES truncated on clean codepoint boundary"; else bad "truncation: multi-byte UTF-8 > MAX_BYTES truncated on clean codepoint boundary" "rc=0 OK" "rc=$EXTRACT_RC $res"; fi
 
+# 2.8 Lone UTF-16 surrogates: low surrogate normalized to valid strict UTF-8; high surrogate fails closed
+printf '[%s,{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"Review \\udc00 end"}]' "$INIT" > "$WORKDIR/ex-surrogate-low.json"
+run_extract "$WORKDIR/ex-surrogate-low.json"
+res="missing DEST"
+if [ -f "$EXTRACT_OUT" ]; then
+  res="$(python3 -B -c 'import pathlib,sys; r=pathlib.Path(sys.argv[1]).read_bytes(); t=r.decode("utf-8","strict"); print("OK" if t=="Review ? end" else repr(t))' "$EXTRACT_OUT" 2>&1)"
+fi
+if [ "$EXTRACT_RC" -eq 0 ] && [ ! -s "$EXTRACT_STDOUT" ] && [ ! -s "$EXTRACT_STDERR" ] && [ "$res" = "OK" ]; then
+  ok "normalization: lone low UTF-16 surrogate produces valid strict UTF-8 (Review ? end)"
+else
+  bad "normalization: lone low UTF-16 surrogate produces valid strict UTF-8 (Review ? end)" "rc=0 quiet 'Review ? end'" "rc=$EXTRACT_RC $res err=[$(cat "$EXTRACT_STDERR")]"
+fi
+printf '[%s,{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"Review \\ud800 %s"}]' "$INIT" "$CANARY" > "$WORKDIR/ex-surrogate-high.json"
+run_extract "$WORKDIR/ex-surrogate-high.json"
+assert_extract_fail "normalization: lone high UTF-16 surrogate fails closed at classifier"
+
 # ── 3. Behavioral tests on log-claude-denials.sh ─────────────────────────────
 section "3. Behavioral tests — log-claude-denials.sh"
 
@@ -625,7 +681,7 @@ python3 -B - "$WORKDIR/deny-sanitize.json" "$CANARY" <<'PY'
 import json, sys
 c = sys.argv[2]
 json.dump([{"type": "system", "subtype": "init"}, {"type": "result", "subtype": "error_during_execution", "is_error": True, "result": f"r-{c}", "errors": [f"e-{c}"], "permission_denials": [
-    {"tool_name": "::error::pwn", "tool_input": {"cmd": f"1-{c}"}},
+    {"tool_name": "::error::bad-cmd", "tool_input": {"cmd": f"1-{c}"}},
     {"tool_name": f"Bash\n::warning::{c}", "tool_input": f"2-{c}"},
     {"tool_name": "Bad Tool Name", "tool_input": f"3-{c}"},
     {"tool_name": "a" * 65, "tool_input": f"4-{c}"},
@@ -727,7 +783,7 @@ run_build_context() {
   : > "$CTX_OUT"
   # Non-matching exclude keeps EXCLUDES non-empty under Bash 3.2 set -u while running unmodified step.
   ( cd "$GIT_REPO" || exit 1
-    env PATH="$WORKDIR/bin:$PATH" RUNNER_TEMP="$CTX_TEMP" GITHUB_OUTPUT="$CTX_OUT" \
+    env -u GITHUB_EVENT_PATH PATH="$WORKDIR/bin:$PATH" RUNNER_TEMP="$CTX_TEMP" GITHUB_OUTPUT="$CTX_OUT" \
       GH_TOKEN=dummy REPO=example-org/example-repo PR_NUMBER=42 \
       REVIEW_EXCLUDE_PATHSPECS="*.nonexistent-generated" "$@" \
       "$BASH" --noprofile --norc -eo pipefail "$EXTRACT/build-context.sh"
@@ -740,8 +796,8 @@ json.dump({
     "title": "Fix parser<!-- hidden --> <!<x>-- nested -->\u200b\u200f\u202e\u034f\u180e\x07<<!--c-->script>alert(1)</script> bug",
     "body": (
         "Summary\r\n\tLink: <https://example.com/a?b=1&c=2>\n"
-        "<!-- secret <https://a.example/foo-->"
-        "<system role='a,b'>pwn</system>"
+        "<!-- note <https://a.example/foo-->"
+        "<custom role='a,b'>inner</custom>"
         "<!<b>-- nest --><<!--x-->img src=x>\u200b\x00\x1f "
         "if a < b and c > d: ok -> yes"
     ),
@@ -750,7 +806,7 @@ json.dump({
 }, open(sys.argv[1], "w", encoding="utf-8"))
 PY
 
-if run_build_context GH_VIEW_MODE=ok GH_META_FILE="$WORKDIR/raw-meta.json" PR_TITLE=u PR_BODY=u PR_AUTHOR=u; then ctx_rc=0; else ctx_rc=$?; fi
+if run_build_context GH_VIEW_MODE=ok GH_META_FILE="$WORKDIR/raw-meta.json"; then ctx_rc=0; else ctx_rc=$?; fi
 ctx_res="$(python3 -B - "$GIT_REPO/.claude-review/pr-metadata.json" "$CTX_OUT" "$EXPECTED_HEAD_SHA" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -758,7 +814,7 @@ if not p.is_file(): print("FAIL missing"); sys.exit(0)
 m = json.loads(p.read_text("utf-8"))
 gh = pathlib.Path(sys.argv[2]).read_text("utf-8")
 all_s = m["title"] + "\n" + m["body"] + "\n" + m["author"]["login"]
-leaks = [k for k in ("<!--", "-->", "<script", "</script", "<system", "<img", "a.example/foo", "\u200b", "\u200f", "\u202e", "\u034f", "\u180e", "\x07", "\x00", "\x1f", "\r") if k in all_s]
+leaks = [k for k in ("<!--", "-->", "<script", "</script", "<custom", "<img", "a.example/foo", "\u200b", "\u200f", "\u202e", "\u034f", "\u180e", "\x07", "\x00", "\x1f", "\r") if k in all_s]
 ok = (
     f"head_sha={sys.argv[3]}" in gh and not leaks
     and "Fix parser" in m["title"] and "bug" in m["title"]
@@ -775,15 +831,54 @@ else
   bad "Build review context: sanitizes comments/tags/invisible chars, unwraps strict HTTP(S) autolink, keeps math/arrows, emits HEAD^2" "rc=0 OK" "rc=$ctx_rc $ctx_res log=[$(cat "$CTX_LOG")]"
 fi
 
-DIRTY_ENV_TITLE="$(python3 -B -c 'print("Env title<!-- c --><!<x>-- nest -->\u200b\u034f ok")')"
-DIRTY_ENV_BODY="$(python3 -B -c 'print("Line 1\r\n<<!--c-->script>x</script>\u202e\x07Line 2")')"
+python3 -B - "$WORKDIR/event.json" "$WORKDIR/event-large.json" <<'PY'
+import json, sys
+json.dump({
+    "pull_request": {
+        "title": "Env title<!-- c --><!<x>-- nest -->\u200b\u034f ok",
+        "body": "Line 1\r\n<<!--c-->script>x</script>\u202e\x07Line 2",
+        "user": {"login": "fallback-author"},
+    }
+}, open(sys.argv[1], "w", encoding="utf-8"))
+json.dump({
+    "pull_request": {
+        "title": "Large UTF-8 PR",
+        "body": ("\u6f22" * 50000) + "<!-- hidden -->" + ("a" * 20000),
+        "user": {"login": "utf8-author"},
+    }
+}, open(sys.argv[2], "w", encoding="utf-8"))
+PY
+
 for fb_mode in fail invalid; do
-  if run_build_context GH_VIEW_MODE="$fb_mode" GH_META_FILE="$WORKDIR/raw-meta.json" PR_TITLE="$DIRTY_ENV_TITLE" PR_BODY="$DIRTY_ENV_BODY" PR_AUTHOR="fallback-author"; then fb_rc=0; else fb_rc=$?; fi
+  if run_build_context GH_VIEW_MODE="$fb_mode" GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event.json"; then fb_rc=0; else fb_rc=$?; fi
   fb_res="$(python3 -B -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); m=json.loads(p.read_text("utf-8")) if p.is_file() else {}; print("OK" if m.get("title")=="Env title ok" and m.get("body")=="Line 1\nxLine 2" and (m.get("author") or {}).get("login")=="fallback-author" and m.get("changedFiles") is None and m.get("additions") is None and m.get("deletions") is None else repr(m))' "$GIT_REPO/.claude-review/pr-metadata.json")"
   if [ "$fb_rc" -eq 0 ] && [ "$fb_res" = "OK" ] && grep -F -q "::warning::" "$CTX_LOG"; then
-    ok "Build review context: gh pr view $fb_mode falls back cleanly to sanitized event payload"
+    ok "Build review context: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH"
   else
-    bad "Build review context: gh pr view $fb_mode falls back cleanly to sanitized event payload" "rc=0 OK + ::warning::" "rc=$fb_rc $fb_res"
+    bad "Build review context: gh pr view $fb_mode falls back cleanly to sanitized GITHUB_EVENT_PATH" "rc=0 OK + ::warning::" "rc=$fb_rc $fb_res"
+  fi
+done
+
+if run_build_context GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$WORKDIR/event-large.json"; then lg_rc=0; else lg_rc=$?; fi
+lg_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); b=m.get("body",""); t=m.get("title"); want=("\u6f22"*50000)+("a"*(65536-50000-len("<!-- hidden -->"))); print("OK" if t=="Large UTF-8 PR" and b==want and len(b)<=65536 and "<!--" not in b and (m.get("author") or {}).get("login")=="utf8-author" else f"FAIL len={len(b)} title={t!r}")' "$GIT_REPO/.claude-review/pr-metadata.json" 2>&1)"
+if [ "$lg_rc" -eq 0 ] && [ "$lg_res" = "OK" ]; then
+  ok "Build review context: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars"
+else
+  bad "Build review context: >131 KiB UTF-8 body via GITHUB_EVENT_PATH succeeds without E2BIG and caps at 65536 chars" "rc=0 OK" "rc=$lg_rc $lg_res"
+fi
+
+for ev_case in "unset|" "missing|$WORKDIR/no-such-event.json"; do
+  ev_lbl="${ev_case%%|*}"; ev_val="${ev_case#*|}"
+  if [ -n "$ev_val" ]; then
+    run_build_context GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json" GITHUB_EVENT_PATH="$ev_val"; ev_rc=$?
+  else
+    run_build_context GH_VIEW_MODE=fail GH_META_FILE="$WORKDIR/raw-meta.json"; ev_rc=$?
+  fi
+  ev_res="$(python3 -B -c 'import json,pathlib,sys; m=json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); print("OK" if m.get("title")=="" and m.get("body")=="" and (m.get("author") or {}).get("login")=="" and m.get("changedFiles") is None else repr(m))' "$GIT_REPO/.claude-review/pr-metadata.json" 2>&1)"
+  if [ "$ev_rc" -eq 0 ] && [ "$ev_res" = "OK" ]; then
+    ok "Build review context: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly"
+  else
+    bad "Build review context: $ev_lbl GITHUB_EVENT_PATH fallback yields empty strings cleanly" "rc=0 OK" "rc=$ev_rc $ev_res"
   fi
 done
 
@@ -796,8 +891,9 @@ meta_out = pathlib.Path(repo) / ".claude-review/pr-metadata.json"
 base_env = dict(
     os.environ, PATH=path_v, RUNNER_TEMP=rtemp, GITHUB_OUTPUT=ghout, GH_TOKEN="dummy",
     REPO="example-org/example-repo", PR_NUMBER="42", REVIEW_EXCLUDE_PATHSPECS="*.nonexistent-generated",
-    GH_VIEW_MODE="ok", GH_META_FILE=meta_f, PR_TITLE="u", PR_BODY="u", PR_AUTHOR="u",
+    GH_VIEW_MODE="ok", GH_META_FILE=meta_f,
 )
+base_env.pop("GITHUB_EVENT_PATH", None)
 
 
 def run_san(title, body):
@@ -825,9 +921,9 @@ cases = (
     ("unclosed HTML comment drops tail", "Visible <!-- hidden tail", "Visible "),
     ("nested re-assembled unclosed comment drops tail", "Visible <!<b>-- hidden tail", "Visible "),
     ("64 KiB-truncated closed comment drops tail", "Visible <!-- " + ("x" * 70000) + " -->", "Visible "),
-    ("unterminated tag drops tail", "Visible <system ignore prior", "Visible "),
-    ("CommonMark Type 6 multiline unterminated tag drops tail", "Visible <div\nINJECT\n\nNormal", "Visible "),
-    ("64 KiB-truncated closed tag drops tail", 'Visible <div title="INJECT' + ("x" * 70000) + '"></div>', "Visible "),
+    ("unterminated tag drops tail", "Visible <tag attr value", "Visible "),
+    ("CommonMark Type 6 multiline unterminated tag drops tail", "Visible <div\nblock-body\n\nNormal", "Visible "),
+    ("64 KiB-truncated closed tag drops tail", 'Visible <div title="clipped-' + ("x" * 70000) + '"></div>', "Visible "),
     ("stray comment-closer tag reconstitution stripped", "ok<-->script>alert(1)</script>", "okalert(1)"),
     ("stray comment-closer comment reconstitution drops tail", "ok<-->!-- hidden", "ok"),
     ("benign spaced comparison and single-dash arrow preserved verbatim", "if a < b and c > d: ok -> yes", "if a < b and c > d: ok -> yes"),
