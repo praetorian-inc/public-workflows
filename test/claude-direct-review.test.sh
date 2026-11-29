@@ -113,12 +113,32 @@ required_outputs = {"review_output", "review_head_sha", "test_requirements_faile
 check("every post-feedback reference to claude-code-action.outputs is declared", bool(referenced_outputs) and referenced_outputs <= declared_outputs, sorted(referenced_outputs), sorted(referenced_outputs - declared_outputs))
 check("claude-code-action declares review_output, review_head_sha, test_requirements_failed", required_outputs <= declared_outputs, sorted(required_outputs), sorted(required_outputs - declared_outputs))
 
+# Self-check workflow_contract.flag_values (--flag=value and bare -- stop)
+fv_self = flag_values(claude_tokens('--allowedTools="Read,Grep" -- --disallowedTools Write'))
+check(
+    "workflow_contract.flag_values handles --flag=value and stops at bare --",
+    tool_list(fv_self.get("allowedTools", [])) == ["Read", "Grep"] and "disallowedTools" not in fv_self,
+    {"allowedTools": ["Read,Grep"]},
+    fv_self,
+)
+
 # Tokenized claude_args & inputs on every anthropics/claude-code-action step
 action_entries = claude_code_action_steps(wf)
 check("claude-code-action has claude-review and claude-review-retry steps", [sid for sid, _, _ in action_entries] == ["claude-review", "claude-review-retry"])
-REQ_ALLOW = {"Read", "Grep", "Glob", "Bash(graphify query:*)", "Bash(graphify explain:*)", "Bash(graphify path:*)"}
-FORBID_ALLOW = {"Bash(gh pr comment:*)", "Bash(gh pr view:*)"}
-REQ_DENY = {"Bash(gh pr comment:*)", "Bash(gh pr view:*)", "Read(.git/**)", "Read(/proc/**)", "Read(**/.env)", "Read(**/.env.*)", "Read(~/.ssh/**)", "Read(~/.aws/**)"}
+REQ_ALLOW = {
+    "Read", "Grep", "Glob",
+    "mcp__graphify__query_graph", "mcp__graphify__get_node", "mcp__graphify__get_neighbors",
+    "mcp__graphify__get_community", "mcp__graphify__god_nodes", "mcp__graphify__graph_stats",
+    "mcp__graphify__shortest_path",
+}
+REQ_DENY = {
+    "Bash",
+    "Read(//proc/**)", "Read(//**/.env)", "Read(//**/.env.*)",
+    "Read(.git/**)", "Read(~/.ssh/**)", "Read(~/.aws/**)",
+    "Bash(gh pr comment:*)", "Bash(gh pr view:*)",
+    "mcp__graphify__list_prs", "mcp__graphify__get_pr_impact", "mcp__graphify__triage_prs",
+}
+FORBID_DENY = {"Read(/proc/**)", "Read(**/.env)", "Read(**/.env.*)"}
 
 for sid, st, expanded in action_entries:
     sw = st.get("with") or {}
@@ -130,13 +150,17 @@ for sid, st, expanded in action_entries:
     check(f"{sid}: --append-system-prompt carries DELIVERY guidance", len(sys_prompts) == 1 and "DELIVERY:" in sys_prompts[0])
     allowed = set(tool_list(flags.get("allowedTools", []) + flags.get("allowed-tools", [])))
     disallowed = set(tool_list(flags.get("disallowedTools", []) + flags.get("disallowed-tools", [])))
-    check(f"{sid}: --allowedTools omits gh pr comment/view", not (allowed & FORBID_ALLOW), "none", sorted(allowed & FORBID_ALLOW))
-    check(f"{sid}: --allowedTools keeps Read/Grep/Glob and graphify allowlist", REQ_ALLOW <= allowed, "all present", sorted(REQ_ALLOW - allowed))
-    check(f"{sid}: --disallowedTools includes gh pr and sensitive Read denies", REQ_DENY <= disallowed, "all present", sorted(REQ_DENY - disallowed))
+    bash_allow = sorted(t for t in allowed if t == "Bash" or t.startswith("Bash("))
+    check(f"{sid}: --allowedTools has zero Bash entries", not bash_allow, "none", bash_allow)
+    check(f"{sid}: --allowedTools keeps Read/Grep/Glob and 7 read-only graphify MCP tools", REQ_ALLOW <= allowed, "all present", sorted(REQ_ALLOW - allowed))
+    check(f"{sid}: --disallowedTools includes Bash, anchored Read, gh pr, and mutating graphify denies", REQ_DENY <= disallowed, "all present", sorted(REQ_DENY - disallowed))
+    check(f"{sid}: --disallowedTools omits unanchored Read(/proc/**) and Read(**/.env*)", not (disallowed & FORBID_DENY), "none", sorted(disallowed & FORBID_DENY))
     check(f"{sid}: zero overlap between allowedTools and disallowedTools", not (allowed & disallowed), "none", sorted(allowed & disallowed))
 
-# Trusted-SHA helper checkout, helper copy, and stale execution-file resets
+# Trusted-SHA helper checkout, helper if: gate, helper copy, and stale execution-file resets
+clear_h = find_step(review_steps, name="Clear _trace before post-review helpers checkout")
 ch = find_step(review_steps, name="Checkout post-review helpers")
+cp_h = find_step(review_steps, name="Copy post-review helpers out of workspace")
 chw = (ch or {}).get("with") or {}
 check(
     "Checkout post-review helpers pins workflow_repository, workflow_sha, persist-credentials=false",
@@ -145,13 +169,33 @@ check(
     and chw.get("ref") == "${{ job.workflow_sha }}"
     and chw.get("persist-credentials") is False,
 )
-cp_run = (find_step(review_steps, name="Copy post-review helpers out of workspace") or {}).get("run") or ""
+check("Checkout post-review helpers sets continue-on-error=true", isinstance(ch, dict) and ch.get("continue-on-error") is True, True, (ch or {}).get("continue-on-error"))
+helper_ifs = [str((s or {}).get("if", "")).strip() for s in (clear_h, ch, cp_h)]
+check(
+    "post-review helper steps exist and share an identical non-empty if: condition",
+    all(isinstance(s, dict) for s in (clear_h, ch, cp_h)) and bool(helper_ifs[0]) and len(set(helper_ifs)) == 1,
+    "3 steps with identical non-empty if:",
+    helper_ifs,
+)
+if helper_ifs[0]:
+    for lbl, canc, ok_v, emp, pri, ret, want in (
+        ("primary success", False, True, "", "success", "skipped", True),
+        ("unrecovered primary failure (always())", False, False, "", "failure", "skipped", True),
+        ("retry failure", False, False, "", "failure", "failure", True),
+        ("retry success", False, True, "", "failure", "success", True),
+        ("pre-review failure (both review steps skipped)", False, False, "", "skipped", "skipped", False),
+        ("empty_scope=true", False, True, "true", "skipped", "skipped", False),
+        ("cancelled run (!cancelled())", True, False, "", "failure", "skipped", False),
+    ):
+        st_map = {"context": {"outputs": {"empty_scope": emp}}, "claude-review": {"outcome": pri}, "claude-review-retry": {"outcome": ret}}
+        check_if(f"post-review helpers if: {lbl}", helper_ifs[0], _ctx(cancelled=canc, ok=ok_v, steps=st_map), want)
+cp_run = (cp_h or {}).get("run") or ""
 need_helpers = ("check-graphify-use.sh", "classify-claude-failure.sh", "extract-claude-review.sh", "log-claude-denials.sh")
 check("Copy post-review helpers copies all four helpers from _trace/ to $RUNNER_TEMP", all(h in cp_run for h in need_helpers) and "_trace/" in cp_run and "$RUNNER_TEMP" in cp_run)
-rst1 = (find_step(review_steps, name="Reset graphify query log") or {}).get("run") or ""
+rst1 = (find_step(review_steps, name="Configure graphify MCP server and reset query log") or {}).get("run") or ""
 rst2_st = find_step(review_steps, name="Reset graphify query log for the retry") or {}
 rst2_env, rst2_run = rst2_st.get("env") or {}, rst2_st.get("run") or ""
-check("Reset graphify query log clears $RUNNER_TEMP/claude-execution-output.json", "rm -f" in rst1 and "$RUNNER_TEMP/claude-execution-output.json" in rst1)
+check("Configure graphify MCP server and reset query log clears $RUNNER_TEMP/claude-execution-output.json", "rm -f" in rst1 and "$RUNNER_TEMP/claude-execution-output.json" in rst1)
 check("Retry reset clears claude-execution-output.json and PRIMARY_EXEC_FILE", "rm -f" in rst2_run and "$RUNNER_TEMP/claude-execution-output.json" in rst2_run and "$PRIMARY_EXEC_FILE" in rst2_run and rst2_env.get("PRIMARY_EXEC_FILE") == "${{ steps.claude-review.outputs.execution_file }}")
 
 # Security-critical if: truth tables
@@ -459,45 +503,37 @@ run_extract "$WORKDIR/ex-redact.json" REDACT_ANTHROPIC_KEY="$SYN_EXACT_ANT" REDA
 assert_extract_ok "redaction: exact env secrets and standard/widened token patterns replaced with [REDACTED]" \
   $'## Claude Review\nexact1=[REDACTED] exact2=[REDACTED] pat1=[REDACTED] pat2=[REDACTED] pat2_long=[REDACTED] pat3=[REDACTED]'
 
-# Adjacent text blocks splitting a TOKEN_PATTERNS token (direct and across an empty block)
-write_blocks_json "$WORKDIR/ex-split-pat-2.json" "Prefix sk-ant-test012345" "6789abcdefghij suffix"
-run_extract "$WORKDIR/ex-split-pat-2.json"
-assert_extract_ok "redaction: TOKEN_PATTERNS token split across 2 adjacent text blocks is redacted" "Prefix [REDACTED] suffix"
-
-write_blocks_json "$WORKDIR/ex-split-pat-empty.json" "Prefix sk-ant-test012345" "" "6789abcdefghij suffix"
-run_extract "$WORKDIR/ex-split-pat-empty.json"
-assert_extract_ok "redaction: TOKEN_PATTERNS token split across intervening empty text block is redacted" "Prefix [REDACTED] suffix"
-
-# Cross-block word-boundary, overflow-backoff, and match-shadowing regressions
+# Cross-block split-token fail-closed checks (has_cross_block_token) and positive guards
 rep() { printf "%${2}s" '' | tr ' ' "$1"; }
+assert_blocks_fail() {
+  local f="$WORKDIR/ex-blk-$1.json" lbl="$2"; shift 2
+  write_blocks_json "$f" "$@"; run_extract "$f"; assert_extract_fail "$lbl" "split token"
+}
 assert_blocks_ok() {
   local f="$WORKDIR/ex-blk-$1.json" lbl="$2" want="$3"; shift 3
   write_blocks_json "$f" "$@"; run_extract "$f"; assert_extract_ok "$lbl" "$want"
 }
 
-assert_blocks_ok wb-gpat "redaction: cross-block github_pat_ with preceding prose block is redacted" $'Found token\n[REDACTED]' \
+assert_blocks_fail sk-2 "split token: sk-ant- across 2 adjacent blocks fails closed" \
+  "foo" "$(printf '%s%s%s' 'sk-' 'ant-' "$(rep A 20)")" "$(rep B 19)"
+assert_blocks_fail sk-empty "split token: sk-ant- across intervening empty block fails closed" \
+  "foo" "$(printf '%s%s%s' 'sk-' 'ant-' "$(rep A 12)")" "" "$(rep B 12)"
+assert_blocks_fail wb-gpat "split token: github_pat_ following word-ending preceding block fails closed" \
   "Found token" "$(printf '%s%s' 'github_pat_' '0123456789')" "abcdefghijkl"
-assert_blocks_ok wb-ghs "redaction: cross-block ghs_ with preceding prose block is redacted" $'Token\n[REDACTED]' \
-  "Token" "$(printf '%s%s' 'ghs_' '0123456789abcdef')" "ghijklmnopqrstuvwxyz"
-WB_NO_MATCH_P1="$(printf '%s%s%s' 'not_a_' 'github_pat_' '0123456789')"
-assert_blocks_ok wb-nomatch "redaction: cross-block github_pat_ preceded by same-block word char stays untouched" "${WB_NO_MATCH_P1}"$'\nabcdefghijkl' \
-  "$WB_NO_MATCH_P1" "abcdefghijkl"
-assert_blocks_ok wb-trail251 "redaction: cross-block 251-char ghp_ preserves trailing boundary and following block" $'Token\n[REDACTED]\nDone' \
-  "Token" "$(printf '%s%s' 'ghp_' "$(rep A 20)")" "$(rep B 231)" "Done"
-assert_blocks_ok ov-ghs "redaction: trailing overflow backoff redacts ghs_ and preserves X*216" $'Token\n[REDACTED]\n'"$(rep X 216)" \
-  "Token" "$(printf '%s%s' 'ghs_' '0123456789abcdef')" "0123456789abcdefghij" "$(rep X 216)"
-assert_blocks_ok ov-gpat "redaction: trailing overflow backoff redacts github_pat_ and preserves X*200" $'Token\n[REDACTED]\n'"$(rep X 200)" \
-  "Token" "$(printf '%s%s' 'github_pat_' '1234567890')" "$(rep A 72)" "$(rep X 200)"
-assert_blocks_ok ov-ghp250 "redaction: trailing overflow backoff redacts 250-char split ghp_ and preserves Done" $'Token\n[REDACTED]\nDone' \
+assert_blocks_fail wb-ghs "split token: ghs_ following word-ending preceding block fails closed" \
+  "Token" "$(printf '%s%s' 'ghs_' '0123456789abcdef')" "0123456789abcdefghij"
+assert_blocks_fail ov-ghp "split token: overflow-style split ghp_ with trailing Done fails closed" \
   "Token" "$(printf '%s%s' 'ghp_' "$(rep A 20)")" "$(rep B 230)" "Done"
 SH_GHP="$(printf '%s%s%s' 'not_a_' 'ghp_' '1234567890')"
-assert_blocks_ok sh-ghs "redaction: match shadowing avoided when invalid ghp_ precedes split ghs_" "${SH_GHP}"$'\n[REDACTED]' \
+assert_blocks_fail sh-ghs "split token: fake-prefix shadowed split ghs_ fails closed" \
   "$SH_GHP" "$(printf '%s%s' 'ghs_' '0123456789abcdef')" "0123456789abcdefghij"
-SH_GPAT="$(printf '%s%s%s' 'not_a_' 'github_pat_' '12345')"
-assert_blocks_ok sh-gpat "redaction: match shadowing avoided when invalid github_pat_ precedes split github_pat_" "${SH_GPAT}"$'\n[REDACTED]' \
-  "$SH_GPAT" "$(printf '%s%s' 'github_pat_' '0123456789')" "abcdefghijkl"
-assert_blocks_ok sh-two "redaction: match shadowing avoided when split ghs_ and split ghp_ flank Z*220" $'Token\n[REDACTED]\n'"$(rep Z 220)"$'\n[REDACTED]' \
-  "Token" "$(printf '%s%s' 'ghs_' "$(rep A 18)")" "$(rep B 18)" "$(rep Z 220)" "$(printf '%s%s' 'ghp_' "$(rep C 18)")" "$(rep D 18)"
+
+WB_NO_MATCH_P1="$(printf '%s%s%s' 'not_a_' 'github_pat_' '0123456789')"
+assert_blocks_ok wb-nomatch "cross-block FP guard: same-block word prefix before github_pat_ stays untouched" "${WB_NO_MATCH_P1}"$'\nabcdefghijkl' \
+  "$WB_NO_MATCH_P1" "abcdefghijkl"
+write_blocks_json "$WORKDIR/ex-blk-live-gh.json" "Token" "$SYN_PAT_GHS" "Done"
+run_extract "$WORKDIR/ex-blk-live-gh.json" REDACT_GITHUB_TOKEN="$SYN_PAT_GHS"
+assert_extract_ok "cross-block FP guard: intact live REDACT_GITHUB_TOKEN before Done pre-redacts cleanly" $'Token\n[REDACTED]\nDone'
 
 # Live runner secret split across blocks OR across newline/whitespace fails closed
 write_blocks_json "$WORKDIR/ex-split-live-blocks.json" "Leak exact-ant-secret" "-marker-771 end"
@@ -751,23 +787,62 @@ for fb_mode in fail invalid; do
   fi
 done
 
-# 64 KiB adversarial cubic payload + >8-deep nested tag/comment payload must finish in < 2s with no residual tags
-perf_res="$(python3 -B - "$GIT_REPO" "$WORKDIR/bin:$PATH" "$CTX_TEMP" "$CTX_OUT" "$WORKDIR/raw-meta-perf.json" "$EXTRACT/build-context.sh" "$BASH" <<'PY'
+# Separate stress tests (<2s each) + unclosed comment/tag, 64 KiB truncation, and reconstitution regressions
+python3 -B - "$GIT_REPO" "$WORKDIR/bin:$PATH" "$CTX_TEMP" "$CTX_OUT" "$WORKDIR/raw-meta-san.json" "$EXTRACT/build-context.sh" "$BASH" > "$WORKDIR/sanitize.tsv" <<'PY' || { echo "ERROR: sanitize runner failed" >&2; exit 1; }
 import json, os, pathlib, subprocess, sys, time
+
 repo, path_v, rtemp, ghout, meta_f, script, bash = sys.argv[1:8]
-cubic = "-->" + ("<!--" * 8000) + ("<" * 10000) + ("a>" * 10000)
+meta_out = pathlib.Path(repo) / ".claude-review/pr-metadata.json"
+base_env = dict(
+    os.environ, PATH=path_v, RUNNER_TEMP=rtemp, GITHUB_OUTPUT=ghout, GH_TOKEN="dummy",
+    REPO="example-org/example-repo", PR_NUMBER="42", REVIEW_EXCLUDE_PATHSPECS="*.nonexistent-generated",
+    GH_VIEW_MODE="ok", GH_META_FILE=meta_f, PR_TITLE="u", PR_BODY="u", PR_AUTHOR="u",
+)
+
+
+def run_san(title, body):
+    json.dump({"title": title, "body": body, "author": {"login": "octocat"}, "changedFiles": 1, "additions": 1, "deletions": 1}, open(meta_f, "w", encoding="utf-8"))
+    t0 = time.monotonic()
+    proc = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", script], cwd=repo, env=base_env, capture_output=True, text=True)
+    dt = time.monotonic() - t0
+    return proc.returncode, dt, json.loads(meta_out.read_text("utf-8")) if meta_out.is_file() else {}
+
+
+def emit(name, ok_v, exp="", act=""):
+    print(f"PASS\t{name}" if ok_v else f"FAIL\t{name}\t{exp}\t{str(act).replace(chr(10), ' ')}")
+
+
+rc, dt, m = run_san("<!--" * 8000, "-->" + ("<!--" * 8000))
+leaks = [k for k in ("<!--", "-->") if k in (m.get("title", "") + m.get("body", ""))]
+emit("Build review context: unclosed-comment stress finishes in <2s with empty sanitized output", rc == 0 and dt < 2.0 and not leaks and m.get("title") == "" and m.get("body") == "", "rc=0 dt<2s empty", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
+
 deep = ("<!" * 12) + ("x>" * 12) + ("<" * 12) + ("script>" * 12) + "if a < b and c > d: ok -> yes"
-json.dump({"title": deep, "body": cubic, "author": {"login": "octocat"}, "changedFiles": 1, "additions": 1, "deletions": 1}, open(meta_f, "w", encoding="utf-8"))
-env = dict(os.environ, PATH=path_v, RUNNER_TEMP=rtemp, GITHUB_OUTPUT=ghout, GH_TOKEN="dummy", REPO="example-org/example-repo", PR_NUMBER="42", REVIEW_EXCLUDE_PATHSPECS="*.nonexistent-generated", GH_VIEW_MODE="ok", GH_META_FILE=meta_f, PR_TITLE="u", PR_BODY="u", PR_AUTHOR="u")
-t0 = time.monotonic()
-proc = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", script], cwd=repo, env=env, capture_output=True, text=True)
-dt = time.monotonic() - t0
-m = json.loads((pathlib.Path(repo) / ".claude-review/pr-metadata.json").read_text("utf-8"))
-leaks = [k for k in ("<!--", "-->", "<script", "<a") if k in (m["title"] + m["body"])]
-print("OK" if proc.returncode == 0 and dt < 2.0 and not leaks and "if a" in m["title"] and "ok" in m["title"] else f"FAIL rc={proc.returncode} dt={dt:.2f}s leaks={leaks!r}")
+rc, dt, m = run_san(deep, ("<" * 10000) + ("a>" * 10000))
+leaks = [k for k in ("<!--", "-->", "<script", "<a") if k in (m.get("title", "") + m.get("body", ""))]
+emit("Build review context: tag-nesting + >8-deep stress finishes in <2s with zero residual tags", rc == 0 and dt < 2.0 and not leaks and "if a" in m.get("title", "") and "ok" in m.get("title", ""), "rc=0 dt<2s no leaks", f"rc={rc} dt={dt:.2f}s leaks={leaks!r}")
+
+cases = (
+    ("unclosed HTML comment drops tail", "Visible <!-- hidden tail", "Visible "),
+    ("nested re-assembled unclosed comment drops tail", "Visible <!<b>-- hidden tail", "Visible "),
+    ("64 KiB-truncated closed comment drops tail", "Visible <!-- " + ("x" * 70000) + " -->", "Visible "),
+    ("unterminated tag drops tail", "Visible <system ignore prior", "Visible "),
+    ("CommonMark Type 6 multiline unterminated tag drops tail", "Visible <div\nINJECT\n\nNormal", "Visible "),
+    ("64 KiB-truncated closed tag drops tail", 'Visible <div title="INJECT' + ("x" * 70000) + '"></div>', "Visible "),
+    ("stray comment-closer tag reconstitution stripped", "ok<-->script>alert(1)</script>", "okalert(1)"),
+    ("stray comment-closer comment reconstitution drops tail", "ok<-->!-- hidden", "ok"),
+    ("benign spaced comparison and single-dash arrow preserved verbatim", "if a < b and c > d: ok -> yes", "if a < b and c > d: ok -> yes"),
+)
+for i in range(0, len(cases), 2):
+    pair = cases[i : i + 2]
+    rc, _, m = run_san(pair[0][1], pair[1][1] if len(pair) > 1 else "")
+    for (lbl, _, want), field in zip(pair, ("title", "body")):
+        got = m.get(field)
+        bad_toks = [k for k in ("<script>", "<!--", "-->") if isinstance(got, str) and k in got]
+        emit(f"Build review context: {lbl}", rc == 0 and got == want and not bad_toks, repr(want), f"rc={rc} got={got!r} bad={bad_toks!r}")
 PY
-)"
-if [ "$perf_res" = "OK" ]; then ok "Build review context: 64 KiB adversarial + >8-deep nested payloads complete in <2s with zero residual tags"; else bad "Build review context: 64 KiB adversarial + >8-deep nested payloads complete in <2s with zero residual tags" "OK" "$perf_res"; fi
+while IFS=$'\t' read -r verdict name exp act; do
+  if [ "$verdict" = "PASS" ]; then ok "$name"; else bad "$name" "$exp" "$act"; fi
+done < "$WORKDIR/sanitize.tsv"
 
 # 5B: Real extracted Check Test Requirements (verifying exit code + GITHUB_OUTPUT failed=true)
 CT_LOG="$WORKDIR/ct.log"; CT_OUT="$WORKDIR/ct-gh-out"

@@ -45,7 +45,7 @@ printf '{"nodes":[]}\n' > "$T/other/graph.json"
 GRAPH="$T/ws/graphify-out/graph.json"
 LOG="$T/queries.jsonl"
 
-# ---- querylog (Claude, Gemini) ----
+# ---- querylog (Claude, Codex, Gemini, Grok) ----
 record() { printf '{"ts":"2026-10-05T00:00:00+00:00","kind":"query","question":"callers","corpus":"%s","nodes_returned":3}\n' "$1"; }
 
 record "$GRAPH" > "$LOG"
@@ -97,237 +97,6 @@ expect pass "querylog skips when the graph is empty" "gate failed with an empty 
   REQUIRED=true FORMAT=querylog QUERY_LOG="$LOG"
 mv "$GRAPH.bak" "$GRAPH"
 
-# ---- codex (rollout JSONL, response_item function_call + output) ----
-CX="$T/codex"
-call() { # call <call_id> <tool> <arguments-json>
-  python3 -c 'import json,sys; print(json.dumps({"timestamp":"t","type":"response_item","payload":{"type":"function_call","name":sys.argv[2],"arguments":sys.argv[3],"call_id":sys.argv[1]}}))' "$@"
-}
-out() { # out <call_id> <output-text>
-  python3 -c 'import json,sys; print(json.dumps({"timestamp":"t","type":"response_item","payload":{"type":"function_call_output","call_id":sys.argv[1],"output":sys.argv[2]}}))' "$@"
-}
-codex_case() { # codex_case <pass|fail> <name> <reason> <needle> <jsonl...>
-  local want="$1" name="$2" reason="$3" needle="$4"
-  shift 4
-  rm -rf "$CX"
-  mkdir -p "$CX/2026/10/05"
-  printf '%s\n' "$@" > "$CX/2026/10/05/rollout.jsonl"
-  find "$CX" -type f -print > "$CX/session-files.txt"
-  expect "$want" "$name" "$reason" "$needle" -- REQUIRED=true FORMAT=codex TRACE="$CX"
-}
-EXITED0=$'Chunk ID: a1\nWall time: 0.4 seconds\nProcess exited with code 0\nOutput:\n3 nodes found'
-EXITED1=$'Chunk ID: a1\nWall time: 0.4 seconds\nProcess exited with code 1\nOutput:\nerror'
-
-codex_case pass "codex exec_command with exit 0 counts" "gate rejected a successful graphify call" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query \"callers of dispatch\""}')" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex shell_command with Exit code: 0 counts" "gate rejected the shell_command output shape" "" \
-  "$(call c1 shell_command '{"command":"graphify explain dispatch"}')" "$(out c1 $'Exit code: 0\nWall time: 0.2 seconds\nOutput:\nok')"
-
-codex_case pass "codex bash -lc wrapper counts" "gate rejected bash -lc graphify" "" \
-  "$(call c1 exec_command '{"cmd":"bash -lc \"graphify path A B\""}')" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex long-running call finished by write_stdin counts" "gate rejected a session that exited 0" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers"}')" \
-  "$(out c1 $'Chunk ID: a1\nWall time: 10.0 seconds\nProcess running with session ID 7\nOutput:\n')" \
-  "$(call c2 write_stdin '{"session_id":7,"chars":""}')" "$(out c2 "$EXITED0")"
-
-codex_case unused "codex nonzero exit is rejected" "gate accepted a failed graphify call" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers"}')" "$(out c1 "$EXITED1")"
-
-codex_case unused "codex call with no output is rejected" "gate accepted a call that never returned" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers"}')"
-
-codex_case unused "codex exit code inside Output is not trusted" "gate read the exit code from command output" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers"}')" \
-  "$(out c1 $'Wall time: 0.4 seconds\nProcess exited with code 1\nOutput:\nProcess exited with code 0')"
-
-codex_case pass "codex graphify with 2>&1 counts" "gate read a redirection as a control operator" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers 2>&1"}')" "$(out c1 "$EXITED0")"
-
-# Bash ends a word at an unquoted < > ( or ), so --graph</dev/null runs as
-# --graph followed by the next word; only a whole-word N>&M redirection counts.
-codex_case unused "codex --graph</dev/null is rejected" "gate read --graph</dev/null as one word" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x --graph</dev/null sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex --graph>&2 is rejected" "gate read --graph>&2 as one word" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x --graph>&2 sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex --graph>/dev/null is rejected" "gate read --graph>/dev/null as one word" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x --graph>/dev/null sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex <(true) process substitution is rejected" "gate accepted a process substitution word" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x <(true)"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex plain output redirection is rejected" "gate accepted >out" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x >out"}')" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex bare >&2 word counts" "gate rejected a whole-word >&2" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers >&2"}')" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex < and > inside single quotes count" "gate rejected literal quoted angle brackets" "" \
-  "$(call c1 exec_command "{\"cmd\":\"graphify query 'a<b>(c)'\"}")" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex graphify with a trailing newline counts" "gate rejected trailing whitespace" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers\n"}')" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex quoted operators inside the question count" "gate split on a quoted operator" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query \"a; b && c | d\""}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex path-qualified ./graphify is rejected" "gate accepted a PR-committed graphify executable" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"./graphify query callers"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex PATH= prefix is rejected" "gate accepted a PATH override to a planted graphify" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"PATH=.:/usr/bin graphify query callers"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex GRAPHIFY_OUT= prefix is rejected" "gate accepted a redirected graph" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"GRAPHIFY_OUT=sub/graphify-out graphify query callers"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex path-qualified ./bash -lc wrapper is rejected" "gate accepted a PR-committed shell" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"./bash -lc \"graphify query callers\""}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex --graph override is rejected" "gate accepted a query against a planted graph" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers --graph sub/planted.json"}')" "$(out c1 "$EXITED0")"
-
-# graphify reads graphify-out/graph.json from its cwd; only the workspace root's
-# graph is neutralized and checked, so a workdir elsewhere does not count.
-mkdir -p "$T/ws/sub/graphify-out"
-codex_case unused "codex workdir in a PR subdirectory is rejected" "gate accepted a query against a subdirectory's planted graph" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers","workdir":"sub"}')" "$(out c1 "$EXITED0")"
-
-ABS_ARGS="$(printf '{"cmd":"graphify query callers","workdir":"%s"}' "$T/ws")"
-codex_case pass "codex workdir equal to the absolute workspace counts" "gate rejected the workspace root spelled absolutely" "" \
-  "$(call c1 exec_command "$ABS_ARGS")" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex workdir . counts" "gate rejected the workspace root spelled ." "" \
-  "$(call c1 shell_command '{"command":"graphify query callers","workdir":"."}')" "$(out c1 $'Exit code: 0\nWall time: 0.2 seconds\nOutput:\nok')"
-
-codex_case unused "codex non-string workdir is rejected" "gate accepted a workdir it cannot resolve" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers","workdir":["sub"]}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex write_stdin finishing a subdirectory session is rejected" "gate credited a session started outside the workspace root" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers","workdir":"sub"}')" \
-  "$(out c1 $'Chunk ID: a1\nWall time: 10.0 seconds\nProcess running with session ID 7\nOutput:\n')" \
-  "$(call c2 write_stdin '{"session_id":7,"chars":""}')" "$(out c2 "$EXITED0")"
-
-# Codex runs cmd under args.shell, so a PR-committed shell binary could exit 0
-# without graphify; only system shells and argument keys that cannot change
-# what runs count.
-codex_case pass "codex exec_command with shell bash counts" "gate rejected the default system shell" "" \
-  "$(call c1 exec_command '{"shell":"bash","cmd":"graphify query callers","yield_time_ms":250}')" "$(out c1 "$EXITED0")"
-codex_case unused "codex exec_command with a workspace shell is rejected" "gate accepted a PR-controlled shell binary" "graphify not used" \
-  "$(call c1 exec_command '{"shell":"./bash","cmd":"graphify query callers"}')" "$(out c1 "$EXITED0")"
-codex_case unused "codex exec_command with an absolute non-system shell is rejected" "gate accepted a shell outside the system set" "graphify not used" \
-  "$(call c1 exec_command '{"shell":"/tmp/sh","cmd":"graphify query callers"}')" "$(out c1 "$EXITED0")"
-codex_case pass "codex non-string shell is skipped, not fatal" "gate crashed or credited a malformed shell argument" "" \
-  "$(call c1 exec_command '{"shell":["bash"],"cmd":"graphify query callers"}')" "$(out c1 "$EXITED0")" \
-  "$(call c2 exec_command '{"cmd":"graphify query callers"}')" "$(out c2 "$EXITED0")"
-codex_case unused "codex non-string shell alone is rejected" "gate credited a malformed shell argument" "graphify not used" \
-  "$(call c1 exec_command '{"shell":{"path":"bash"},"cmd":"graphify query callers"}')" "$(out c1 "$EXITED0")"
-codex_case unused "codex exec_command with environment_id is rejected" "gate accepted a call aimed at another environment" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers","environment_id":"remote"}')" "$(out c1 "$EXITED0")"
-codex_case unused "codex shell_command with sandbox_permissions is rejected" "gate accepted an escalated call" "graphify not used" \
-  "$(call c1 shell_command '{"command":"graphify query callers","sandbox_permissions":"require_escalated"}')" "$(out c1 $'Exit code: 0\nWall time: 0.2 seconds\nOutput:\nok')"
-codex_case pass "codex shell_command with login and timeout_ms counts" "gate rejected harmless shell_command arguments" "" \
-  "$(call c1 shell_command '{"command":"graphify query callers","login":false,"timeout_ms":60000}')" "$(out c1 $'Exit code: 0\nWall time: 0.2 seconds\nOutput:\nok')"
-
-# Shell expansion makes the argv graphify runs with differ from the one the
-# checker reads, so $, backticks and unquoted glob/brace/tilde words do not count.
-# shellcheck disable=SC2016  # literal shell text the checker must reject
-codex_case unused "codex \$(...) expansion is rejected" "gate accepted a substitution that can expand to --graph" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x $(echo --graph) sub/graphify-out/graph.json"}')" "$(out c1 "$EXITED0")"
-
-# shellcheck disable=SC2016  # literal shell text the checker must reject
-codex_case unused "codex backtick substitution is rejected" "gate accepted a backtick substitution" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x `echo --graph` sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-# shellcheck disable=SC2016  # literal shell text the checker must reject
-codex_case unused "codex \$VAR expansion is rejected" "gate accepted a variable expansion" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x $G sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-# shellcheck disable=SC2016  # literal shell text the checker must reject
-codex_case unused "codex \${X} expansion is rejected" "gate accepted a braced variable expansion" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x ${G} sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-# shellcheck disable=SC2016  # literal shell text the checker must reject
-codex_case unused "codex \$(...) inside double quotes is rejected" "gate treated double quotes as literal" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query \"$(echo x)\""}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex unquoted glob is rejected" "gate accepted a glob that can match a PR file named --graph" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x --gr* sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-# Built outside $(...): bash 3.2 brace-expands words inside a quoted $(...).
-BRACE_ARGS='{"cmd":"graphify query x {--graph,sub/g.json}"}'
-codex_case unused "codex brace expansion is rejected" "gate accepted a brace expansion" "graphify not used" \
-  "$(call c1 exec_command "$BRACE_ARGS")" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex unquoted tilde is rejected" "gate accepted a tilde expansion" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x ~"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex backslash-escaped --graph is rejected" "gate read --gr\\aph as a different word than the shell does" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query x --gr\\aph sub/g.json"}')" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex \$(...) inside single quotes counts" "gate rejected literal single-quoted text" "" \
-  "$(call c1 exec_command "{\"cmd\":\"graphify query '\$(literal) \`x\` \$G *'\"}")" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex glob characters inside double quotes count" "gate rejected a quoted question mark" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query \"who calls dispatch?\""}')" "$(out c1 "$EXITED0")"
-
-codex_case pass "codex /bin/bash -lc wrapper counts" "gate rejected the system shell" "" \
-  "$(call c1 exec_command '{"cmd":"/bin/bash -lc \"graphify query callers\""}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex write_stdin finish with nonzero exit is rejected" "gate accepted a session that exited 1" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers"}')" \
-  "$(out c1 $'Chunk ID: a1\nWall time: 10.0 seconds\nProcess running with session ID 7\nOutput:\n')" \
-  "$(call c2 write_stdin '{"session_id":7,"chars":""}')" "$(out c2 "$EXITED1")"
-
-codex_case unused "codex write_stdin to another session is rejected" "gate credited an unrelated session's exit" "graphify not used" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers"}')" \
-  "$(out c1 $'Chunk ID: a1\nWall time: 10.0 seconds\nProcess running with session ID 7\nOutput:\n')" \
-  "$(call c2 write_stdin '{"session_id":8,"chars":""}')" "$(out c2 "$EXITED0")"
-
-codex_case unused "codex shell_command exit code inside Output is not trusted" "gate read Exit code: from command output" "" \
-  "$(call c1 shell_command '{"command":"graphify query callers"}')" \
-  "$(out c1 $'Exit code: 1\nWall time: 0.2 seconds\nOutput:\nExit code: 0')"
-
-codex_case unused "codex true || graphify is rejected" "gate accepted a graphify call that never runs" "" \
-  "$(call c1 exec_command '{"cmd":"true || graphify query callers"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex test && graphify is rejected" "gate accepted a chained graphify call" "" \
-  "$(call c1 exec_command '{"cmd":"test -f graphify-out/graph.json && graphify query callers"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex graphify; true is rejected" "gate tied a later command's exit to graphify" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers; true"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex graphify | head is rejected" "gate tied a pipe's exit to graphify" "" \
-  "$(call c1 exec_command '{"cmd":"graphify query callers | head"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex echo graphify is rejected" "gate accepted echo" "" \
-  "$(call c1 exec_command '{"cmd":"echo graphify query callers"}')" "$(out c1 "$EXITED0")"
-
-codex_case unused "codex non-function_call with arguments is rejected" "gate accepted a custom_tool_call / event field" "" \
-  '{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec_command","call_id":"c1","input":"x","arguments":"{\"cmd\":\"graphify query callers\"}"}}' \
-  '{"type":"event_msg","payload":{"type":"exec_command_end","command":["graphify","query","callers"],"exit_code":0}}' \
-  "$(out c1 "$EXITED0")"
-
-codex_case unused "codex other tool name is rejected" "gate accepted a non-shell function_call" "" \
-  "$(call c1 apply_patch '{"cmd":"graphify query callers"}')" "$(out c1 "$EXITED0")"
-
-codex_case error "codex trace with no rollout records is reported as missing" "gate accepted an empty trace" "Codex session trace missing or unstaged" \
-  '{"type":"session_meta","payload":{"id":"x"}}'
-
-rm -rf "$CX"
-mkdir -p "$CX"
-: > "$CX/session-files.txt"
-expect error "codex trace with only the file list is reported as missing" "gate accepted an unstaged trace" "Codex session trace missing or unstaged" -- \
-  REQUIRED=true FORMAT=codex TRACE="$CX"
-
-rm -rf "$CX"
-expect error "codex missing trace directory is reported as missing" "gate accepted a missing trace" "Codex session trace missing or unstaged" -- \
-  REQUIRED=true FORMAT=codex TRACE="$CX"
-
-expect pass "not required skips a missing codex trace" "gate failed with REQUIRED=false" "" -- \
-  REQUIRED=false FORMAT=codex TRACE="$CX"
-
 # ---- removed formats ----
 printf '%s\n' '{"type":"tool_use","tool_name":"run_shell_command","parameters":{"command":"graphify query x"}}' > "$T/gemini.jsonl"
 expect error "the removed gemini argv format is rejected" "gate still parses gemini traces" "unknown graphify trace format" -- \
@@ -335,6 +104,9 @@ expect error "the removed gemini argv format is rejected" "gate still parses gem
 
 expect error "the removed grok notes format is rejected" "gate still parses grok notes reads" "unknown graphify trace format" -- \
   REQUIRED=true FORMAT=grok TRACE="$T/gemini.jsonl"
+
+expect error "the removed codex trace format is rejected" "gate still parses codex traces" "unknown graphify trace format" -- \
+  REQUIRED=true FORMAT=codex TRACE="$T/gemini.jsonl"
 
 # ---- evaluation errors exit 2, not 1 ----
 expect error "unknown format exits 2" "gate treated an unknown format as unused" "unknown graphify trace format" -- \
@@ -349,9 +121,6 @@ expect error "querylog without QUERY_LOG exits 2" "gate treated a missing QUERY_
 mkdir -p "$T/logdir"
 expect error "unreadable querylog exits 2" "gate treated an unreadable log as unused" "cannot evaluate" -- \
   REQUIRED=true FORMAT=querylog QUERY_LOG="$T/logdir"
-
-expect error "codex without TRACE exits 2" "gate treated a missing TRACE setting as unused" "TRACE is required" -- \
-  REQUIRED=true FORMAT=codex
 
 # ---- grok (graphify MCP server query log) ----
 # query_graph logs kind "mcp_query" with corpus = the graph path the server was
@@ -438,21 +207,6 @@ expect error "unreadable added list exits 2" "gate skipped on a missing added li
 
 expect unused "CHANGED_FILES unset keeps today's behavior" "gate skipped without a changed list" "query log is missing" -- \
   REQUIRED=true FORMAT=querylog QUERY_LOG="$LOG" GRAPH="$GW"
-
-# Codex: the workspace graph ($T/ws/graphify-out/graph.json) is the default.
-cp "$GW" "$T/ws/graphify-out/graph.json"
-mkdir -p "$T/codex-empty"
-printf 'AGENTS.md\n' > "$CF"; : > "$AF"
-expect pass "codex format, not warranted, passes without a trace hit" "codex gate failed a docs-only PR" "graphify not required" -- \
-  REQUIRED=true FORMAT=codex TRACE="$T/codex-empty" CHANGED_FILES="$CF" ADDED_FILES="$AF"
-
-printf 'pkg/a.go\n' > "$CF"
-rm -rf "$CX"; mkdir -p "$CX/2026/10/05"
-printf '%s\n' "$(call c1 exec_command '{"cmd":"ls"}')" "$(out c1 "$EXITED0")" > "$CX/2026/10/05/rollout.jsonl"
-find "$CX" -type f -print > "$CX/session-files.txt"
-expect unused "codex format, warranted, with no graphify call is unused" "codex gate skipped a graphed change" "graphify not used" -- \
-  REQUIRED=true FORMAT=codex TRACE="$CX" CHANGED_FILES="$CF" ADDED_FILES="$AF"
-printf '{"nodes":[]}\n' > "$T/ws/graphify-out/graph.json"
 
 # Decide mode: prints the decision and required=..., needs no log or trace.
 printf 'AGENTS.md\n' > "$CF"; : > "$AF"
@@ -622,10 +376,10 @@ for bot in claude codex gemini grok; do
     bad "$bot context writes the graphify lists with -z --no-renames" "graphify lists not written with git diff -z --no-renames, or agent-facing lists changed"
   fi
   # shellcheck disable=SC2016  # literal workflow text, not an expansion
-  if grep -F 'REQUIRED=true FORMAT=' "$wf" | grep -F -q 'CHANGED_FILES="$RUNNER_TEMP/graphify-changed-files.txt" ADDED_FILES="$RUNNER_TEMP/graphify-added-files.txt"'; then
-    ok "$bot gate passes the graphify lists"
+  if grep -F 'REQUIRED=true FORMAT=querylog' "$wf" | grep -F -q 'CHANGED_FILES="$RUNNER_TEMP/graphify-changed-files.txt" ADDED_FILES="$RUNNER_TEMP/graphify-added-files.txt"'; then
+    ok "$bot gate passes the graphify lists (FORMAT=querylog)"
   else
-    bad "$bot gate passes the graphify lists" "gate does not pass CHANGED_FILES/ADDED_FILES"
+    bad "$bot gate passes the graphify lists (FORMAT=querylog)" "gate does not pass FORMAT=querylog with CHANGED_FILES/ADDED_FILES"
   fi
 done
 
@@ -663,14 +417,13 @@ check_graphify_prompt() {
   fi
 }
 check_graphify_prompt claude \
-  'Run at least one graphify query before findings.' \
-  "the job reads graphify's own query log and fails if no graphify query against graphify-out/graph.json was logged." \
+  'Call the graphify MCP tool query_graph at least once before findings, for the code this PR touches.' \
+  "the job reads graphify's own query log and fails if no query_graph call against graphify-out/graph.json was logged." \
   "The job reads graphify's own query log"
-# shellcheck disable=SC2016  # literal workflow text, not an expansion
 check_graphify_prompt codex \
-  'Run `graphify query`, `graphify explain`, or `graphify path` at least once before findings.' \
-  'the job fails if the session trace has none.' \
-  'The job fails if the session trace has none.'
+  'Call the graphify MCP tool query_graph at least once before findings, for the code this PR touches.' \
+  'the job fails if no query_graph call reached the graph.' \
+  'The job fails if no query_graph call reached the graph.'
 check_graphify_prompt grok \
   'Call the graphify MCP tool query_graph at least once before findings, for the code this PR touches.' \
   'the job fails if no query_graph call reached the graph.' \

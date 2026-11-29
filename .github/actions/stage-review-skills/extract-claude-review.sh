@@ -99,6 +99,36 @@ def is_ascii_word(ch):
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
+def has_cross_block_token(parts, env_secrets):
+    if not parts or len(parts) < 2:
+        return False
+    cleaned = list(parts)
+    for secret_val in env_secrets:
+        cleaned = [p.replace(secret_val, "[REDACTED]") for p in cleaned]
+    cleaned_body = "\n".join(cleaned)
+    raw = "".join(cleaned)
+    starts = []
+    pos = 0
+    for part in cleaned:
+        starts.append(pos)
+        pos += len(part)
+    for pattern, needs_wb in CROSS_BLOCK_TOKEN_PATTERNS:
+        cursor = 0
+        while cursor < len(raw):
+            m = pattern.search(raw, cursor)
+            if m is None:
+                break
+            s, e = m.span()
+            b_start = bisect.bisect_right(starts, s) - 1
+            b_end = bisect.bisect_right(starts, e - 1) - 1
+            if b_start < b_end and not (
+                needs_wb and s + b_start > 0 and is_ascii_word(cleaned_body[s + b_start - 1])
+            ):
+                return True
+            cursor = s + 1
+    return False
+
+
 def fail(msg):
     print(f"extract-claude-review: {msg}", file=sys.stderr)
     sys.exit(1)
@@ -210,73 +240,9 @@ for secret_val in env_secrets:
     if len(compact_sec) >= 8 and compact_sec in compact:
         fail("extracted review appears to contain a split secret")
 
-# Cross-block TOKEN_PATTERNS redaction when fallback joined multiple text blocks.
-if parts is not None and len(parts) > 1:
-    raw_joined = "".join(parts)
-    starts = []
-    pos = 0
-    for part in parts:
-        starts.append(pos)
-        pos += len(part)
-
-    spans = []
-    for pattern, needs_wb in CROSS_BLOCK_TOKEN_PATTERNS:
-        cursor = 0
-        while cursor < len(raw_joined):
-            match = pattern.search(raw_joined, cursor)
-            if match is None:
-                break
-            s, e = match.span()
-            if e <= s:
-                cursor = s + 1
-                continue
-            b_start = bisect.bisect_right(starts, s) - 1
-            b_end = bisect.bisect_right(starts, e - 1) - 1
-            if b_start == b_end:
-                cursor = s + 1
-                continue
-            s_b = s + b_start
-            e_b = e + b_end
-            if needs_wb and s_b > 0 and is_ascii_word(body[s_b - 1]):
-                cursor = s + 1
-                continue
-            if needs_wb and e_b < len(body) and is_ascii_word(body[e_b]):
-                matched_end = None
-                b = b_end
-                while b > b_start:
-                    cand_e = starts[b]
-                    if cand_e <= s:
-                        break
-                    if pattern.fullmatch(raw_joined, s, cand_e):
-                        cand_b_end = bisect.bisect_right(starts, cand_e - 1) - 1
-                        if cand_b_end > b_start:
-                            matched_end = (cand_e, cand_e + cand_b_end)
-                        break
-                    b = bisect.bisect_left(starts, cand_e) - 1
-                if matched_end is None:
-                    cursor = s + 1
-                    continue
-                e, e_b = matched_end
-            spans.append((s_b, e_b))
-            cursor = e
-
-    if spans:
-        spans.sort()
-        merged = [spans[0]]
-        for s_b, e_b in spans[1:]:
-            prev_s, prev_e = merged[-1]
-            if s_b <= prev_e:
-                merged[-1] = (prev_s, max(prev_e, e_b))
-            else:
-                merged.append((s_b, e_b))
-        chunks = []
-        cursor = 0
-        for s_b, e_b in merged:
-            chunks.append(body[cursor:s_b])
-            chunks.append("[REDACTED]")
-            cursor = e_b
-        chunks.append(body[cursor:])
-        body = "".join(chunks)
+# Fail-closed split token check when fallback joined multiple text blocks.
+if has_cross_block_token(parts, env_secrets):
+    fail("extracted review appears to contain a split token")
 
 # Defensive redaction BEFORE truncation so secrets cannot split across cuts.
 for secret_val in env_secrets:

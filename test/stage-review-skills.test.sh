@@ -121,6 +121,15 @@ check "vendored stages exactly the allowlisted ids" "got=$(staged_ids "$T/ws/$DE
 check "vendored never calls git or curl" "$(ls "$T/fix")" no_network "$T"
 check "vendored claude invocations are /id lines" "got=$(read_multi "$T/github_output" invocations)" \
   [ "$(read_multi "$T/github_output" invocations)" = "$(printf '%s\n' "$EXPECTED_IDS" | sed 's#^#/#')" ]
+qcg_skill="$REPO_ROOT/.github/actions/stage-review-skills/allowlist/querying-code-graphs/SKILL.md"
+check "vendored querying-code-graphs SKILL.md names MCP query_graph" "query_graph missing in $qcg_skill" \
+  grep -F -q 'query_graph' "$qcg_skill"
+if ! grep -E -q 'graphify (query|explain|path|update)|make graphify-|resolve_skill' "$qcg_skill"; then
+  ok "vendored querying-code-graphs SKILL.md has no CLI, Makefile, or resolve_skill directives"
+else
+  bad "vendored querying-code-graphs SKILL.md has no CLI, Makefile, or resolve_skill directives" \
+    "found forbidden directives: $(grep -E -n 'graphify (query|explain|path|update)|make graphify-|resolve_skill' "$qcg_skill")"
+fi
 
 # --- 1b. stray legacy env is ignored ---
 section "1b. legacy SKILLS_* env ignored"

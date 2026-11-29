@@ -171,22 +171,10 @@ def tokenize(expr: str) -> list[tuple[str, str]]:
 
 
 def _resolve_status(name: str, env: Mapping[str, Any]) -> bool:
-    key_with_parens = f"{name}()"
-    if key_with_parens in env:
-        return bool(env[key_with_parens])
-    if name in env:
-        return bool(env[name])
-    if name == "always":
-        return True
-    if name == "cancelled":
-        return False
-    cancelled = _resolve_status("cancelled", env)
-    failed = bool(env.get("_failed", env.get("failure()", env.get("failure", False))))
-    if name == "failure":
-        return failed and not cancelled
-    if name == "success":
-        return not failed and not cancelled
-    raise ExprError(f"unsupported function {name}()")
+    key = f"{name}()"
+    if key not in env:
+        raise ExprError(f"missing status {key}")
+    return bool(env[key])
 
 
 def _is_supported_context(parts: list[str]) -> bool:
@@ -213,8 +201,6 @@ def _lookup_context(ident: str, env: Mapping[str, Any]) -> Any:
     parts = ident.split(".")
     if not _is_supported_context(parts):
         raise ExprError(f"unsupported context {ident}")
-    if ident in env:
-        return env[ident]
     cur: Any = env
     for part in parts:
         if isinstance(cur, Mapping) and part in cur:
@@ -331,14 +317,15 @@ def evaluate(expr: str, env: Mapping[str, Any] | None = None) -> bool:
 
     Supports ``!``, ``&&``, ``||``, ``( )``, ``==``, ``!=``, string/bool/null
     literals, status functions (``success()``, ``failure()``, ``cancelled()``,
-    ``always()``), and dotted lookups for ``steps.<id>.outcome|conclusion``,
+    ``always()``, resolved via matching ``"<name>()"`` keys in ``env``), and
+    dotted lookups for ``steps.<id>.outcome|conclusion``,
     ``steps.<id>.outputs.<key>``, ``needs.<job>.result``,
-    ``needs.<job>.outputs.<key>``, and ``inputs.<key>`` (either flat dotted
-    keys or nested dicts in ``env``; missing keys evaluate to ``None``).
-    Equality follows GitHub Actions semantics for strings, booleans, and
-    ``null`` (case-insensitive strings; ``null``, ``false``, and blank strings
-    compare equal across types), and a condition naming no status function is
-    implicitly wrapped in ``success() && (...)``.
+    ``needs.<job>.outputs.<key>``, and ``inputs.<key>`` (nested dicts in
+    ``env``; missing keys evaluate to ``None``). Equality follows GitHub
+    Actions semantics for strings, booleans, and ``null`` (case-insensitive
+    strings; ``null``, ``false``, and blank strings compare equal across
+    types), and a condition naming no status function is implicitly wrapped in
+    ``success() && (...)``.
     """
     ctx: Mapping[str, Any] = {} if env is None else env
     src = expr.strip()
