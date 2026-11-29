@@ -30,6 +30,8 @@ on:
       - 'test/check-grok-skill-trace.test.sh'
       - 'test/check-graphify-use.test.sh'
       - 'test/agents-md-drift-comment.test.sh'
+      - 'test/claude-direct-review.test.sh'
+      - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
       - 'test/smoke-graphify-mcp.sh'
@@ -58,6 +60,8 @@ on:
       - 'test/check-grok-skill-trace.test.sh'
       - 'test/check-graphify-use.test.sh'
       - 'test/agents-md-drift-comment.test.sh'
+      - 'test/claude-direct-review.test.sh'
+      - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
       - 'test/smoke-graphify-mcp.sh'
@@ -150,6 +154,9 @@ jobs:
 
       - name: Install PyYAML
         run: pip install "PyYAML==6.0.2"
+
+      - name: Unit-test Claude two-job direct review posting and hardening
+        run: bash test/claude-direct-review.test.sh
 
       - name: Unit-test instruction-file drift comment path (ENG-5663) and Claude review --settings pin
         run: bash test/agents-md-drift-comment.test.sh

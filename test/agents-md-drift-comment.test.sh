@@ -64,14 +64,23 @@ section "Static contract — model tool surface, schema, and post-step wiring"
 
 # Each check prints "PASS<TAB>name" or "FAIL<TAB>name<TAB>expected<TAB>actual";
 # the post step's run: body is written out for the behavioural cases below.
-python3 - "$WORKFLOW" "$EXTRACT" "$REPO_ROOT/.github/workflows/claude-code.yml" > "$WORKDIR/static.tsv" <<'PY' || { echo "ERROR: static extraction failed" >&2; exit 1; }
+python3 -B - "$WORKFLOW" "$EXTRACT" "$REPO_ROOT/.github/workflows/claude-code.yml" "$REPO_ROOT/test" > "$WORKDIR/static.tsv" <<'PY' || { echo "ERROR: static extraction failed" >&2; exit 1; }
 import json
 import pathlib
 import re
-import shlex
 import sys
 
 import yaml
+
+sys.path.insert(0, sys.argv[4])
+from workflow_contract import (
+    ExprError,
+    claude_code_action_steps,
+    claude_tokens,
+    evaluate,
+    flag_values,
+    tool_list,
+)
 
 wf = yaml.safe_load(open(sys.argv[1]))
 out = pathlib.Path(sys.argv[2])
@@ -103,39 +112,9 @@ model_id = model.get("id")
 check("model step has an id", bool(model_id), "an id", model_id)
 
 # ── Tokenize claude_args the way the action does (shell-quote semantics) ──
-# `${{ ... }}` is resolved by Actions before the action sees the string; swap
-# each for an inert placeholder so the tokenizer sees what the action sees.
-def claude_tokens(raw):
-    raw = "\n".join(l for l in raw.split("\n") if not l.strip().startswith("#"))
-    raw = re.sub(r"\$\{\{.*?\}\}", "EXPR", raw)
-    return shlex.split(raw)
-
-
-def flag_values(tokens):
-    flags = {}
-    cur = None
-    for t in tokens:
-        if t.startswith("--"):
-            cur = t[2:]
-            flags.setdefault(cur, [])
-        elif cur is not None:
-            flags[cur].append(t)
-    return flags
-
-
 flags = flag_values(claude_tokens(model["with"]["claude_args"]))
-
-
-def tool_list(*names):
-    vals = []
-    for n in names:
-        for v in flags.get(n, []):
-            vals += [x.strip() for x in v.split(",") if x.strip()]
-    return vals
-
-
-allowed = tool_list("allowedTools", "allowed-tools")
-disallowed = tool_list("disallowedTools", "disallowed-tools")
+allowed = tool_list(flags.get("allowedTools", []) + flags.get("allowed-tools", []))
+disallowed = tool_list(flags.get("disallowedTools", []) + flags.get("disallowed-tools", []))
 
 # Closed read-only allowlist: any tool added to the model must be reviewed
 # here, so a comment-capable tool cannot slip in unnoticed.
@@ -190,120 +169,6 @@ cond = str(post.get("if", ""))
 
 
 # ── Evaluate the post step's if: the way Actions does ──
-# A minimal evaluator for the expression subset a step condition uses:
-# ! && || ( ) == != , string/bool/null literals, steps.<id>.outcome|conclusion,
-# and the status functions. Strings compare case-insensitively, and a condition
-# naming no status function is implicitly `success() && (...)`, as in Actions.
-# Anything outside the subset raises, so an unrecognised condition fails loudly.
-class ExprError(Exception):
-    pass
-
-
-TOKEN = re.compile(r"\s*(?:(&&|\|\||==|!=|!|\(|\)|,)|'((?:[^']|'')*)'|([A-Za-z_][A-Za-z0-9_.\-]*))")
-STATUS_FUNCS = {"success", "failure", "cancelled", "always"}
-
-
-def tokenize(src):
-    toks, i = [], 0
-    src = src.strip()
-    while i < len(src):
-        m = TOKEN.match(src, i)
-        if not m or m.end() == i:
-            raise ExprError("cannot tokenize at %r" % src[i:])
-        op, s, ident = m.groups()
-        toks.append(("op", op) if op else ("str", s.replace("''", "'")) if s is not None else ("id", ident))
-        i = m.end()
-        while i < len(src) and src[i].isspace():
-            i += 1
-    return toks
-
-
-def evaluate(src, ctx):
-    src = src.strip()
-    if src.startswith("${{") and src.endswith("}}"):
-        src = src[3:-2]
-    toks = tokenize(src)
-    if not any(t == ("id", f) for f in STATUS_FUNCS for t in toks):
-        toks = [("id", "success"), ("op", "("), ("op", ")"), ("op", "&&"), ("op", "(")] + toks + [("op", ")")]
-    pos = [0]
-
-    def peek():
-        return toks[pos[0]] if pos[0] < len(toks) else (None, None)
-
-    def take(kind=None, val=None):
-        t = peek()
-        if (kind and t[0] != kind) or (val and t[1] != val):
-            raise ExprError("expected %s %s, got %r" % (kind, val, t))
-        pos[0] += 1
-        return t
-
-    def norm(v):
-        return v.lower() if isinstance(v, str) else v
-
-    def primary():
-        k, v = peek()
-        if (k, v) == ("op", "("):
-            take()
-            r = disj()
-            take("op", ")")
-            return r
-        if k == "str":
-            take()
-            return v
-        if k == "id":
-            take()
-            if v in ("true", "false"):
-                return v == "true"
-            if v == "null":
-                return None
-            if peek() == ("op", "("):
-                take()
-                take("op", ")")
-                if v not in STATUS_FUNCS:
-                    raise ExprError("unsupported function %s()" % v)
-                return ctx[v + "()"]
-            parts = v.split(".")
-            if len(parts) == 3 and parts[0] == "steps" and parts[2] in ("outcome", "conclusion"):
-                return ctx["steps"].get(parts[1], {}).get(parts[2], "success")
-            raise ExprError("unsupported context %s" % v)
-        raise ExprError("unexpected token %r" % ((k, v),))
-
-    def cmp_():
-        left = primary()
-        while peek() in (("op", "=="), ("op", "!=")):
-            op = take()[1]
-            right = primary()
-            left = (norm(left) == norm(right)) == (op == "==")
-        return left
-
-    def unary():
-        if peek() == ("op", "!"):
-            take()
-            return not unary()
-        return cmp_()
-
-    def conj():
-        left = unary()
-        while peek() == ("op", "&&"):
-            take()
-            right = unary()
-            left = left and right
-        return left
-
-    def disj():
-        left = conj()
-        while peek() == ("op", "||"):
-            take()
-            right = conj()
-            left = left or right
-        return left
-
-    r = disj()
-    if pos[0] != len(toks):
-        raise ExprError("trailing tokens %r" % toks[pos[0]:])
-    return bool(r)
-
-
 # Expected run/skip table: publish whatever the model step concluded (success
 # OR failure, so a crashed analysis still surfaces its no-result warning), but
 # never when it was skipped (scope said nothing to check) or the run was
@@ -347,14 +212,7 @@ if schema is not None:
 # which Actions puts in place of its `${{ env.… }}` before the action sees it.
 SETTINGS = '{"switchModelsOnFlag": false}'
 review = yaml.safe_load(open(sys.argv[3], encoding="utf-8"))
-review_steps = []
-for job in review["jobs"].values():
-    block = (job.get("env") or {}).get("CLAUDE_HARDENED_ARGS", "")
-    for st in job.get("steps", []):
-        if str(st.get("uses", "")).startswith("anthropics/claude-code-action@"):
-            args = (st.get("with") or {}).get("claude_args", "")
-            review_steps.append((st.get("id"), re.sub(
-                r"\$\{\{\s*env\.CLAUDE_HARDENED_ARGS\s*\}\}", lambda m: block, args)))
+review_steps = [(sid, expanded) for sid, _st, expanded in claude_code_action_steps(review)]
 check("claude-code.yml has claude-code-action steps", bool(review_steps), "at least one", len(review_steps))
 for sid, raw in review_steps:
     toks = claude_tokens(raw)
