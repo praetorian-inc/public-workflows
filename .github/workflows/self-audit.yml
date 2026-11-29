@@ -19,6 +19,7 @@ on:
       - 'test/read-gemini-served-models.test.sh'
       - 'test/classify-claude-failure.test.sh'
       - 'test/gemini-graphify-tools.test.sh'
+      - 'test/claude-turns.test.sh'
       - 'test/grok-cli-pin.test.sh'
       - 'test/grok-graphify-tools.test.sh'
       - 'test/no-pr-graph-overlay.test.sh'
@@ -41,6 +42,7 @@ on:
       - 'test/read-gemini-served-models.test.sh'
       - 'test/classify-claude-failure.test.sh'
       - 'test/gemini-graphify-tools.test.sh'
+      - 'test/claude-turns.test.sh'
       - 'test/grok-cli-pin.test.sh'
       - 'test/grok-graphify-tools.test.sh'
       - 'test/no-pr-graph-overlay.test.sh'
@@ -100,6 +102,9 @@ jobs:
 
       - name: Unit-test Gemini graphify tool allowlist (ENG-7654)
         run: bash test/gemini-graphify-tools.test.sh
+
+      - name: Unit-test Claude turn cap (LAB-8447)
+        run: bash test/claude-turns.test.sh
 
       - name: Unit-test Grok CLI pin and turn cap (ENG-8335)
         run: bash test/grok-cli-pin.test.sh
