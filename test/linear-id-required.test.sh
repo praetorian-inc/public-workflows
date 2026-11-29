@@ -98,10 +98,16 @@ check("env: maps exactly the pull request fields and inputs the cases set", env 
 keys = (inputs.get("team-keys") or {}).get("default") or ""
 check("team-keys has a default", bool(keys.strip()), "non-empty", keys)
 exempt = (inputs.get("exempt-authors") or {}).get("default") or ""
-check("exempt-authors defaults to dependabot[bot]", exempt == "dependabot[bot]", "dependabot[bot]", exempt)
+check(
+    "exempt-authors defaults to dependabot[bot] and praetorian-ci-repin[bot]",
+    exempt == "dependabot[bot] praetorian-ci-repin[bot]",
+    "dependabot[bot] praetorian-ci-repin[bot]",
+    exempt,
+)
 
 (out / "check.sh").write_text(body)
 (out / "team-keys.txt").write_text(keys)
+(out / "exempt-authors.txt").write_text(exempt)
 PY
 
 while IFS=$'\t' read -r verdict name exp act; do
@@ -121,6 +127,7 @@ else
 fi
 
 DEFAULT_KEYS="$(cat "$WORKDIR/team-keys.txt")"
+DEFAULT_EXEMPT="$(cat "$WORKDIR/exempt-authors.txt")"
 
 # run_step <branch> <title> <body> [author] [event] [team-keys] [exempt-authors]
 # Runs the extracted step with only its env: names set; leaves the exit status
@@ -132,7 +139,7 @@ run_step() {
       BRANCH="$1" TITLE="$2" BODY="$3" \
       AUTHOR="${4:-octocat}" \
       TEAM_KEYS="${6-$DEFAULT_KEYS}" \
-      EXEMPT_AUTHORS="${7-dependabot[bot]}" \
+      EXEMPT_AUTHORS="${7-$DEFAULT_EXEMPT}" \
       bash -e "$WORKDIR/check.sh" 2>&1
   )"
   RC=$?
@@ -202,6 +209,14 @@ if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q 'needs no Linear issue'; then
   ok "dependabot[bot]"
 else
   bad "dependabot[bot]" "rc=0 and the exempt line" "rc=$RC, $OUT"
+fi
+# Unquoted, praetorian-ci-repin[bot] would glob. The default exempt list, not an override.
+: > "$WORKDIR/praetorian-ci-repinb"
+run_step "chore/repin-public-workflows" "chore: repin public-workflows" "" "praetorian-ci-repin[bot]"
+if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q 'needs no Linear issue'; then
+  ok "praetorian-ci-repin[bot] with no issue id"
+else
+  bad "praetorian-ci-repin[bot] with no issue id" "rc=0 and the exempt line" "rc=$RC, $OUT"
 fi
 expect_fail "a human login that only looks like dependabot" "dependabot/x" "Bump vite" "" "dependabot"
 run_step "renovate/vite-6.x" "Bump vite" "" "renovate[bot]" "pull_request" "$DEFAULT_KEYS" "dependabot[bot] renovate[bot]"

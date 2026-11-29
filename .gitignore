@@ -19,3 +19,7 @@ coverage.out
 
 # Node.js
 node_modules/
+
+# Local Python bytecode from the repin script and its tests
+__pycache__/
+*.pyc

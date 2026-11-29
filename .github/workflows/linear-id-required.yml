@@ -50,7 +50,7 @@ on:
         description: "Space-separated GitHub logins whose pull requests need no Linear issue."
         required: false
         type: string
-        default: "dependabot[bot]"
+        default: "dependabot[bot] praetorian-ci-repin[bot]"
 
       enable-harden-runner:
         description: "Whether to install StepSecurity Harden-Runner."

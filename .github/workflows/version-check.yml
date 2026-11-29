@@ -46,6 +46,36 @@ jobs:
 
       - name: Check version was bumped
         run: |
+          # A grouped public-workflows repin touches only workflow pins, the
+          # Dependabot ignore, and the caller opt-out file. That diff does not
+          # bump plugin.json. Any other path keeps the check below.
+          allow=1
+          changed=$(git diff --name-only origin/main...HEAD)
+          if [ -z "$changed" ]; then
+            allow=0
+          fi
+          rest="$changed"
+          while [ -n "$rest" ]; do
+            path="${rest%%$'\n'*}"
+            case "$rest" in
+              *$'\n'*) rest="${rest#*$'\n'}" ;;
+              *) rest="" ;;
+            esac
+            [ -n "$path" ] || continue
+            case "$path" in
+              .github/dependabot.yml|.github/repin-public-workflows.yml) continue ;;
+            esac
+            stripped="${path#.github/workflows/}"
+            if [ "$stripped" != "$path" ]; then
+              continue
+            fi
+            allow=0
+          done
+          if [ "$allow" -eq 1 ]; then
+            echo "Repin-only diff; plugin.json version bump not required."
+            exit 0
+          fi
+
           BASE_VERSION=$(git show origin/main:.claude-plugin/plugin.json | jq -r '.version')
           PR_VERSION=$(jq -r '.version' .claude-plugin/plugin.json)
 

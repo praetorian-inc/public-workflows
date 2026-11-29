@@ -698,7 +698,7 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 | Input | Default | Purpose |
 |---|---|---|
 | `team-keys` | every team key in the Praetorian workspace on 2026-11-17 | Space- or newline-separated keys an id may start with. Letters and digits only. A team created later needs a release or the full list here |
-| `exempt-authors` | `dependabot[bot]` | Space-separated logins whose pull requests need no issue |
+| `exempt-authors` | `dependabot[bot] praetorian-ci-repin[bot]` | Space-separated logins whose pull requests need no issue |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
 | `harden-runner-policy` | `audit` | `audit` or `block`. The job makes no network calls |
 
@@ -1262,6 +1262,30 @@ uses: praetorian-inc/public-workflows/.github/workflows/go-ci.yml@v1
 Use [ratchet](https://github.com/sethvargo/ratchet) to auto-pin.
 
 **`leaderboard-metrics.yml` has an extra coupling:** its callers' pinned SHA must also be listed in the AWS IAM trust for the metrics role (the trust matches the OIDC `job_workflow_ref` claim byte-for-byte), so pin bumps follow the coordinated runbook in that workflow's header ([ENG-4164](https://linear.app/praetorianlabs/issue/ENG-4164)) rather than a plain `uses:` edit. The former `@main` exception is closed; during the ENG-4164 migration window the trust temporarily accepts both `@refs/heads/main` and the pinned SHA until the fleet is rolled.
+
+## Automated repin
+
+Annotated `vX.Y.Z` tags on this repository run `repin-public-workflows.yml`. The program peels the tag to a commit SHA and opens one grouped pull request per eligible `praetorian-inc` repository, on branch `chore/repin-public-workflows`. It does not merge, does not enable automatic merging, and does not bypass rulesets on default branches. Prerelease tags, lightweight tags, and major bumps are skipped unless a manual dispatch sets allow-major. A manual dispatch that names a bad tag fails.
+
+**Opt out** with `.github/repin-public-workflows.yml` in the caller:
+
+```yaml
+opt_out: false
+freeze:
+  - go-ci.yml
+```
+
+`opt_out: true` freezes every pin. `freeze` lists reusable workflow filenames. A missing file means no opt-out. `opt_out` values other than `true` or `false` fail that repository; the program does not guess.
+
+**Always skipped, even when the file changed:**
+
+- `leaderboard-metrics.yml` and `leaderboard-backfill.yml` (OIDC `job_workflow_ref` is locked)
+- `version-bump.yml` when the caller triggers on `pull_request` (push-only callers may update)
+- `ts-ci.yml` when the caller sets `enable-private-deps: true` and does not set a non-empty `private-deps-repos`
+
+**Repositories never opened:** archived repos, forks, template repos, sandbox repos (`sandbox`, `sandbox-*`, `*-sandbox`, `*-sandbox-*`), and `praetorian-inc/public-workflows` itself.
+
+**Secrets.** The workflow reads repository secrets `REPIN_APP_ID` and `REPIN_APP_PRIVATE_KEY` only. Do not create organization secrets of these names. The GitHub App slug is `praetorian-ci-repin`. The job sets `owner` and leaves `repositories` unset so the minted token can open pull requests across the installation; the private key never leaves this repository. The job's `GITHUB_TOKEN` stays `contents: read`. The app token is not passed to checkout or to a reusable workflow. Do not add the app to a default-branch ruleset bypass list.
 
 ## Contributing
 

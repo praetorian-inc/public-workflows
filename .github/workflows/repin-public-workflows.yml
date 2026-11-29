@@ -1,0 +1,82 @@
+name: Repin public-workflows
+
+# Non-callable. On an annotated v* tag, peel that tag and open one grouped
+# pull request per eligible praetorian-inc repository. workflow_dispatch is
+# strict: an invalid tag fails the job. Tag pushes are not strict.
+#
+# Repository secrets only: REPIN_APP_ID and REPIN_APP_PRIVATE_KEY. Do not
+# create organization secrets of these names. App slug: praetorian-ci-repin.
+# owner without repositories mints a token for every repository in this
+# installation — that is the job. The private key stays a repository secret
+# of public-workflows and is not passed to checkout or to a reusable workflow.
+# GITHUB_TOKEN stays contents: read. This workflow does not merge and does
+# not bypass rulesets on default branches.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Annotated vX.Y.Z tag to repin"
+        required: true
+        type: string
+      dry_run:
+        description: "Print the plan and do not open pull requests"
+        required: false
+        type: boolean
+        default: true
+      allow_major_bump:
+        description: "Allow a major version bump"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repin-public-workflows
+  cancel-in-progress: false
+
+jobs:
+  repin:
+    name: Repin caller repositories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@8d3c67de8e2fe68ef647c8db1e6a09f647780f40  # v2.19.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Mint repin app token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0 # zizmor: ignore[github-app] token scope bounded by praetorian-ci-repin App install
+        with:
+          app-id: ${{ secrets.REPIN_APP_ID }}
+          private-key: ${{ secrets.REPIN_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Repin
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPIN_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          REPIN_SOURCE_ROOT: ${{ github.workspace }}
+          REPIN_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+          REPIN_ALLOW_MAJOR: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_major_bump && 'true' || 'false' }}
+          REPIN_STRICT: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+        run: python3 scripts/repin_public_workflows.py
