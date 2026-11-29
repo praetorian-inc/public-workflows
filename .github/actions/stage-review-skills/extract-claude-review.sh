@@ -73,17 +73,30 @@ REDACT_GITHUB_TOKEN="${REDACT_GITHUB_TOKEN:-}" \
 MAX_CHARS="${MAX_CHARS:-65536}" \
 MAX_BYTES="${MAX_BYTES:-120000}" \
 python3 -I - <<'PY'
+import bisect
 import json
 import os
 import re
 import sys
 
 NOTICE = "\n\n---\n*Review truncated to fit the GitHub PR review size limit.*"
-TOKEN_PATTERNS = (
-    re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}", re.ASCII),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{36,251}\b", re.ASCII),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{11,221}\b", re.ASCII),
+_TOKEN_SPECS = (
+    (r"sk-ant-[A-Za-z0-9_-]{20,}", False),
+    (r"gh[pousr]_[A-Za-z0-9_]{36,251}", True),
+    (r"github_pat_[A-Za-z0-9_]{11,221}", True),
 )
+TOKEN_PATTERNS = tuple(
+    re.compile(rf"\b{pat}\b" if wb else pat, re.ASCII)
+    for pat, wb in _TOKEN_SPECS
+)
+CROSS_BLOCK_TOKEN_PATTERNS = tuple(
+    (re.compile(pat, re.ASCII), wb)
+    for pat, wb in _TOKEN_SPECS
+)
+
+
+def is_ascii_word(ch):
+    return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
 def fail(msg):
@@ -147,10 +160,16 @@ before = entries[:result_idx]
 if result.get("is_error") is not False or result.get("subtype") != "success":
     fail("Claude execution did not succeed")
 
+def normalize_utf8(text):
+    # Normalize lone surrogates from JSON escapes so UTF-8 encoding and offsets align.
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+parts = None
 body = ""
 res_text = result.get("result")
 if isinstance(res_text, str) and res_text.strip():
-    body = res_text
+    body = normalize_utf8(res_text)
 else:
     for entry in reversed(before):
         if not is_main_assistant(entry):
@@ -159,10 +178,10 @@ else:
         if isinstance(msg, dict):
             content = msg.get("content")
             if isinstance(content, str):
-                body = content
+                body = normalize_utf8(content)
             elif isinstance(content, list):
                 parts = [
-                    block["text"]
+                    normalize_utf8(block["text"])
                     for block in content
                     if isinstance(block, dict)
                     and block.get("type") == "text"
@@ -171,21 +190,104 @@ else:
                 body = "\n".join(parts)
         break
 
-body = body.strip()
-if not body:
+if not body.strip():
     fail("Claude execution produced empty review text")
 
-# Normalize any lone surrogates from JSON escapes so UTF-8 encoding cannot fail.
-body = body.encode("utf-8", errors="replace").decode("utf-8")
+env_secrets = [
+    val
+    for secret_var in ("REDACT_ANTHROPIC_KEY", "REDACT_GITHUB_TOKEN")
+    if (val := os.environ.get(secret_var, ""))
+]
+
+# Fail-closed split live secret check: redact intact verbatim secrets on a
+# temporary copy first, then reject any secret surviving via whitespace/newlines.
+tmp = body
+for secret_val in env_secrets:
+    tmp = tmp.replace(secret_val, "[REDACTED]")
+compact = "".join(tmp.split())
+for secret_val in env_secrets:
+    compact_sec = "".join(secret_val.split())
+    if len(compact_sec) >= 8 and compact_sec in compact:
+        fail("extracted review appears to contain a split secret")
+
+# Cross-block TOKEN_PATTERNS redaction when fallback joined multiple text blocks.
+if parts is not None and len(parts) > 1:
+    raw_joined = "".join(parts)
+    starts = []
+    pos = 0
+    for part in parts:
+        starts.append(pos)
+        pos += len(part)
+
+    spans = []
+    for pattern, needs_wb in CROSS_BLOCK_TOKEN_PATTERNS:
+        cursor = 0
+        while cursor < len(raw_joined):
+            match = pattern.search(raw_joined, cursor)
+            if match is None:
+                break
+            s, e = match.span()
+            if e <= s:
+                cursor = s + 1
+                continue
+            b_start = bisect.bisect_right(starts, s) - 1
+            b_end = bisect.bisect_right(starts, e - 1) - 1
+            if b_start == b_end:
+                cursor = s + 1
+                continue
+            s_b = s + b_start
+            e_b = e + b_end
+            if needs_wb and s_b > 0 and is_ascii_word(body[s_b - 1]):
+                cursor = s + 1
+                continue
+            if needs_wb and e_b < len(body) and is_ascii_word(body[e_b]):
+                matched_end = None
+                b = b_end
+                while b > b_start:
+                    cand_e = starts[b]
+                    if cand_e <= s:
+                        break
+                    if pattern.fullmatch(raw_joined, s, cand_e):
+                        cand_b_end = bisect.bisect_right(starts, cand_e - 1) - 1
+                        if cand_b_end > b_start:
+                            matched_end = (cand_e, cand_e + cand_b_end)
+                        break
+                    b = bisect.bisect_left(starts, cand_e) - 1
+                if matched_end is None:
+                    cursor = s + 1
+                    continue
+                e, e_b = matched_end
+            spans.append((s_b, e_b))
+            cursor = e
+
+    if spans:
+        spans.sort()
+        merged = [spans[0]]
+        for s_b, e_b in spans[1:]:
+            prev_s, prev_e = merged[-1]
+            if s_b <= prev_e:
+                merged[-1] = (prev_s, max(prev_e, e_b))
+            else:
+                merged.append((s_b, e_b))
+        chunks = []
+        cursor = 0
+        for s_b, e_b in merged:
+            chunks.append(body[cursor:s_b])
+            chunks.append("[REDACTED]")
+            cursor = e_b
+        chunks.append(body[cursor:])
+        body = "".join(chunks)
 
 # Defensive redaction BEFORE truncation so secrets cannot split across cuts.
-for secret_var in ("REDACT_ANTHROPIC_KEY", "REDACT_GITHUB_TOKEN"):
-    secret_val = os.environ.get(secret_var, "")
-    if secret_val:
-        body = body.replace(secret_val, "[REDACTED]")
+for secret_val in env_secrets:
+    body = body.replace(secret_val, "[REDACTED]")
 
 for pattern in TOKEN_PATTERNS:
     body = pattern.sub("[REDACTED]", body)
+
+body = body.strip()
+if not body:
+    fail("Claude execution produced empty review text")
 
 # Enforce both character and UTF-8 byte ceilings on clean character boundaries.
 if len(body) > max_chars or len(body.encode("utf-8")) > max_bytes:

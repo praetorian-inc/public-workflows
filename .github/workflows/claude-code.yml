@@ -279,14 +279,23 @@ jobs:
 
     # Single source of truth for the hardened tool surface (allow/deny lists,
     # turn cap, effort level, Claude Code's model switch for flagged requests
-    # turned off, defensive system prompt) and subprocess env scrubbing. Both
-    # the primary "Run Claude PR Action" step and its refusal-retry step build
-    # their claude_args as a --model line followed by CLAUDE_HARDENED_ARGS, so
-    # the two invocations cannot drift. CODEOWNERS requires AppSec
-    # (security-engineering) review on any change here — see the primary step's
-    # design-note comments for the full rationale behind each line.
+    # turned off, defensive system prompt). Both the primary "Run Claude PR
+    # Action" step and its refusal-retry step build their claude_args as a
+    # --model line followed by CLAUDE_HARDENED_ARGS, so the two invocations
+    # cannot drift. CODEOWNERS requires AppSec (security-engineering) review on
+    # any change here — see the primary step's design-note comments for the full
+    # rationale behind each line.
+    #
+    # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is intentionally left unset (neither "1"
+    # nor "0"): Claude Code CLI's CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 hard-requires
+    # bubblewrap and disabling Ubuntu 24.04's kernel.apparmor_restrict_unprivileged_userns,
+    # which conflicts with StepSecurity Harden-Runner (disable-sudo-and-containers: true
+    # as step 1 and harden-runner-policy: block) and hits upstream
+    # anthropics/claude-code-action#1547. Leaving it unset avoids opting out if
+    # allowed_non_write_users were ever enabled. Isolation relies on
+    # Harden-Runner, read-only job permissions, and tool-layer allow/deny lists
+    # (mirroring grok-code.yml).
     env:
-      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
       CLAUDE_HARDENED_ARGS: |
         --allowedTools "Bash(graphify query:*),Bash(graphify explain:*),Bash(graphify path:*),Read,Grep,Glob"
         --disallowedTools "Bash(curl:*),Bash(wget:*),Bash(gh api:*),Bash(gh auth:*),Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git rm:*),Read(.git/**),Read(/proc/**),Read(**/.env),Read(**/.env.*),Read(~/.ssh/**),Read(~/.aws/**),Write,Edit,MultiEdit,Skill,WebFetch,WebSearch,NotebookEdit,Monitor"
@@ -300,6 +309,7 @@ jobs:
       empty_scope: ${{ steps.context.outputs.empty_scope }}
       review_head_sha: ${{ steps.context.outputs.head_sha }}
       review_output: ${{ steps.extract-review.outputs.review }}
+      test_requirements_failed: ${{ steps.check-tests.outputs.failed }}
 
     steps:
       - name: Harden Runner
@@ -428,15 +438,56 @@ jobs:
           import re
           import unicodedata
 
-          HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
-          TAG_RE = re.compile(r"</?[A-Za-z_][^>]*>")
+          MAX_SANITIZE_CHARS = 65536
+          MAX_SANITIZE_PASSES = 8
+          AUTOLINK_RE = re.compile(r"<(https?://[^\s<>\"'`]+(?<!--))>")
           EXTRA_INVISIBLE = frozenset({"\u034f", "\u180e"})
+
+
+          def strip_comments_linear(s):
+              out = []
+              i = 0
+              while True:
+                  start = s.find("<!--", i)
+                  if start == -1:
+                      out.append(s[i:])
+                      return "".join(out)
+                  end = s.find("-->", start + 4)
+                  if end == -1:
+                      out.append(s[i:])
+                      return "".join(out)
+                  out.append(s[i:start])
+                  i = end + 3
+
+
+          def strip_tags_linear(s):
+              out = []
+              i = 0
+              n = len(s)
+              while True:
+                  start = s.find("<", i)
+                  if start == -1:
+                      out.append(s[i:])
+                      return "".join(out)
+                  nxt = start + 1
+                  if nxt < n and s[nxt] == "/":
+                      nxt += 1
+                  if nxt < n and s[nxt].isascii() and (s[nxt].isalpha() or s[nxt] == "_"):
+                      end = s.find(">", nxt + 1)
+                      if end == -1:
+                          out.append(s[i:])
+                          return "".join(out)
+                      out.append(s[i:start])
+                      i = end + 1
+                  else:
+                      out.append(s[i : start + 1])
+                      i = start + 1
 
 
           def sanitize_text(value):
               if not isinstance(value, str):
                   return ""
-              text = value.replace("\r\n", "\n")
+              text = value[:MAX_SANITIZE_CHARS].replace("\r\n", "\n")
               text = "".join(
                   ch
                   for ch in text
@@ -446,16 +497,15 @@ jobs:
                       and unicodedata.category(ch) not in ("Cc", "Cf")
                   )
               )
-              while True:
-                  cleaned = text
-                  if "<!--" in cleaned and "-->" in cleaned:
-                      cleaned = HTML_COMMENT_RE.sub("", cleaned)
-                  if "<" in cleaned and ">" in cleaned:
-                      cleaned = TAG_RE.sub("", cleaned)
+              # Unwrap strict HTTP(S) autolinks to bare URLs; generics/placeholders
+              # (Map<K, V>, <SHA>) stay intentionally stripped to prevent XML tag-framing bypasses.
+              text = AUTOLINK_RE.sub(r"\1", text)
+              for _ in range(MAX_SANITIZE_PASSES):
+                  cleaned = strip_tags_linear(strip_comments_linear(text))
                   if cleaned == text:
-                      break
+                      return text
                   text = cleaned
-              return text
+              return text.replace("<!--", "").replace("-->", "").replace("<", "").replace(">", "")
 
 
           raw_path = os.environ.get("RAW_META", "")
@@ -1106,6 +1156,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Check Test Requirements
+        id: check-tests
         if: ${{ inputs.require_tests && steps.context.outputs.empty_scope != 'true' && steps.extract-review.outcome == 'success' }}
         env:
           REVIEW_FILE: ${{ runner.temp }}/claude-review-body.md
@@ -1132,6 +1183,7 @@ jobs:
           if [ "$has_go_ts" -ge 1 ]; then
             if [ "$has_sig" -ge 1 ] && [ "$has_tests" -lt 1 ]; then
               echo "❌ Significant changes detected without unit tests"
+              echo "failed=true" >> "$GITHUB_OUTPUT"
               exit 1
             fi
           fi
@@ -1165,6 +1217,9 @@ jobs:
   # checkout, no ANTHROPIC_API_KEY) and runs no untrusted code — it publishes
   # via pulls.createReview with hardcoded event='COMMENT' pinned to the reviewed
   # HEAD^2 commit SHA, or posts the empty-scope skip notice / timeout notice.
+  # When `Check Test Requirements` fails after a valid review was extracted, the
+  # review job still fails red for branch protection while this job still
+  # publishes that validated review so the author can read the findings.
   # A review job that hits its timeout-minutes ends 'cancelled' while
   # cancelled() stays false, because the run itself was not cancelled; its
   # started output is 'true'. A job replaced while it waited in the concurrency
@@ -1175,6 +1230,7 @@ jobs:
     if: >-
       always() && !cancelled() && (
         needs.claude-code-action.result == 'success' ||
+        (needs.claude-code-action.result == 'failure' && needs.claude-code-action.outputs.test_requirements_failed == 'true') ||
         (needs.claude-code-action.result == 'cancelled' && needs.claude-code-action.outputs.started == 'true')
       )
     runs-on: ubuntu-24.04
@@ -1192,7 +1248,11 @@ jobs:
           disable-sudo-and-containers: true
 
       - name: Post PR review
-        if: needs.claude-code-action.result == 'success' && needs.claude-code-action.outputs.empty_scope != 'true'
+        if: >-
+          (
+            needs.claude-code-action.result == 'success' ||
+            (needs.claude-code-action.result == 'failure' && needs.claude-code-action.outputs.test_requirements_failed == 'true')
+          ) && needs.claude-code-action.outputs.empty_scope != 'true'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         env:
           CLAUDE_REVIEW: ${{ needs.claude-code-action.outputs.review_output }}

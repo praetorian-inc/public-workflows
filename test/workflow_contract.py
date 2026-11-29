@@ -8,7 +8,6 @@ expansion, and a minimal GitHub Actions ``if:`` expression parser/evaluator.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-import math
 import re
 import shlex
 from typing import Any
@@ -100,6 +99,10 @@ def tool_list(values: Iterable[str]) -> list[str]:
     return items
 
 
+def _as_mapping(val: Any) -> Mapping[str, Any]:
+    return val if isinstance(val, Mapping) else {}
+
+
 def claude_code_action_steps(
     wf: Mapping[str, Any],
 ) -> list[tuple[str | None, dict[str, Any], str]]:
@@ -109,7 +112,7 @@ def claude_code_action_steps(
     or workflow ``env`` into ``with.claude_args`` and returns
     ``(step_id, step_dict, expanded_claude_args)`` in workflow order.
     """
-    wf_env = wf.get("env") if isinstance(wf.get("env"), Mapping) else {}
+    wf_env = _as_mapping(wf.get("env"))
     wf_block = wf_env.get("CLAUDE_HARDENED_ARGS", "")
     jobs = wf.get("jobs")
     if not isinstance(jobs, Mapping):
@@ -119,7 +122,7 @@ def claude_code_action_steps(
     for job in jobs.values():
         if not isinstance(job, Mapping):
             continue
-        job_env = job.get("env") if isinstance(job.get("env"), Mapping) else {}
+        job_env = _as_mapping(job.get("env"))
         job_block = job_env.get("CLAUDE_HARDENED_ARGS", wf_block)
         steps = job.get("steps")
         if not isinstance(steps, list):
@@ -129,12 +132,10 @@ def claude_code_action_steps(
                 continue
             if not str(step.get("uses", "")).startswith(_CLAUDE_ACTION_PREFIX):
                 continue
-            step_env = step.get("env") if isinstance(step.get("env"), Mapping) else {}
+            step_env = _as_mapping(step.get("env"))
             block_val = step_env.get("CLAUDE_HARDENED_ARGS", job_block)
             block = "" if block_val is None else str(block_val)
-            step_with = (
-                step.get("with") if isinstance(step.get("with"), Mapping) else {}
-            )
+            step_with = _as_mapping(step.get("with"))
             raw_args = step_with.get("claude_args")
             args_str = "" if raw_args is None else str(raw_args)
             expanded = _HARDENED_ARGS_RE.sub(lambda _m, b=block: b, args_str)
@@ -223,47 +224,22 @@ def _lookup_context(ident: str, env: Mapping[str, Any]) -> Any:
     return cur
 
 
-def _to_actions_number(val: Any) -> float | None:
-    if val is None:
-        return 0.0
-    if isinstance(val, bool):
-        return 1.0 if val else 0.0
-    if isinstance(val, (int, float)):
-        num = float(val)
-        return num if math.isfinite(num) else None
-    if isinstance(val, str):
-        stripped = val.strip()
-        if not stripped:
-            return 0.0
-        if "_" in stripped:
-            return None
-        try:
-            num = float(stripped)
-        except ValueError:
-            return None
-        return num if math.isfinite(num) else None
-    return None
+def _is_actions_empty(val: Any) -> bool:
+    return val is None or val is False or (isinstance(val, str) and not val.strip())
 
 
-def _actions_eq(left: Any, right: Any) -> bool:
+def _actions_equal(left: Any, right: Any) -> bool:
     if isinstance(left, str) and isinstance(right, str):
         return left.lower() == right.lower()
     if isinstance(left, bool) and isinstance(right, bool):
         return left is right
     if left is None and right is None:
         return True
-    if (
-        isinstance(left, (int, float))
-        and not isinstance(left, bool)
-        and isinstance(right, (int, float))
-        and not isinstance(right, bool)
+    if isinstance(left, (str, bool, type(None))) or isinstance(
+        right, (str, bool, type(None))
     ):
-        return left == right
-    if type(left) is type(right):
-        return left is right
-    a = _to_actions_number(left)
-    b = _to_actions_number(right)
-    return a is not None and b is not None and a == b
+        return _is_actions_empty(left) and _is_actions_empty(right)
+    return bool(left == right)
 
 
 class _ExprParser:
@@ -330,7 +306,7 @@ class _ExprParser:
         while self._peek() in (("op", "=="), ("op", "!=")):
             op = self._take()[1]
             right = self._unary()
-            left = _actions_eq(left, right) == (op == "==")
+            left = _actions_equal(left, right) == (op == "==")
         return left
 
     def _conj(self) -> Any:
@@ -359,10 +335,10 @@ def evaluate(expr: str, env: Mapping[str, Any] | None = None) -> bool:
     ``steps.<id>.outputs.<key>``, ``needs.<job>.result``,
     ``needs.<job>.outputs.<key>``, and ``inputs.<key>`` (either flat dotted
     keys or nested dicts in ``env``; missing keys evaluate to ``None``).
-    Equality follows GitHub Actions semantics (case-insensitive strings,
-    numeric cross-type coercion for ``null``/booleans/strings/numbers), and a
-    condition naming no status function is implicitly wrapped in
-    ``success() && (...)``.
+    Equality follows GitHub Actions semantics for strings, booleans, and
+    ``null`` (case-insensitive strings; ``null``, ``false``, and blank strings
+    compare equal across types), and a condition naming no status function is
+    implicitly wrapped in ``success() && (...)``.
     """
     ctx: Mapping[str, Any] = {} if env is None else env
     src = expr.strip()
