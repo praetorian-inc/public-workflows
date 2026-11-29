@@ -73,10 +73,10 @@ else
   bad "gemini-4-neon override sets thinkingLevel HIGH" "probe=${probe:-none}"
 fi
 
-if printf '%s\n' "$probe" | grep -q -x -F 'turns=80'; then
-  ok "maxSessionTurns is a flat 80"
+if printf '%s\n' "$probe" | grep -q -x -F 'turns=100'; then
+  ok "maxSessionTurns is a flat 100"
 else
-  bad "maxSessionTurns is a flat 80" "probe=${probe:-none}"
+  bad "maxSessionTurns is a flat 100" "probe=${probe:-none}"
 fi
 
 for gone in 'id: turns' 'steps.turns' '50 + n * 3'; do
@@ -97,10 +97,10 @@ else
   bad "gemini-review timeout is 30 minutes" "${TIMEOUT:-no job-level timeout-minutes}"
 fi
 if printf '%s\n' "$TIMEOUT" | grep '^    #' | grep -q -E '(^|[^0-9])30 min' \
-  && printf '%s\n' "$TIMEOUT" | grep '^    #' | grep -q -E '(^|[^0-9])80 (session )?turns'; then
-  ok "timeout comment states 30 minutes and 80 turns"
+  && printf '%s\n' "$TIMEOUT" | grep '^    #' | grep -q -E '(^|[^0-9])100 (session )?turns'; then
+  ok "timeout comment states 30 minutes and 100 turns"
 else
-  bad "timeout comment states 30 minutes and 80 turns" "${TIMEOUT:-no comment}"
+  bad "timeout comment states 30 minutes and 100 turns" "${TIMEOUT:-no comment}"
 fi
 
 if grep -F -q 'ci-review-deny.toml' "$WF"; then

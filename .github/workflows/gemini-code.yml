@@ -256,8 +256,8 @@ jobs:
       group: gemini-review-job-${{ github.repository }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: false
 
-    # Wall-clock ceiling on the agent: 30 minutes for a flat 80 session turns
-    # (`model.maxSessionTurns: 80`). The turn cap bounds tool-call turns, not
+    # Wall-clock ceiling on the agent: 30 minutes for a flat 100 session turns
+    # (`model.maxSessionTurns: 100`). The turn cap bounds tool-call turns, not
     # wall time; 30 min makes a stuck/looping run fail noticeably rather than
     # hang. This is the hard backstop if the turn cap is ever miscounted.
     timeout-minutes: 30
@@ -656,11 +656,11 @@ jobs:
           export GRAPHIFY_QUERY_LOG_ENABLE=1
           rm -f -- "$GRAPHIFY_QUERY_LOG"
           mkdir -p .gemini
-          # LAB-7944: a flat 80 turns on every PR, and thinking level HIGH for
+          # LAB-7944: a flat 100 turns on every PR, and thinking level HIGH for
           # gemini-4-neon (the override matches that model ID only).
           cat > .gemini/settings.json <<'SETTINGS_EOF'
           {
-            "model": { "maxSessionTurns": 80 },
+            "model": { "maxSessionTurns": 100 },
             "modelConfigs": {
               "customOverrides": [
                 { "match": { "model": "gemini-4-neon" }, "modelConfig": { "generateContentConfig": { "thinkingConfig": { "thinkingLevel": "HIGH" } } } }

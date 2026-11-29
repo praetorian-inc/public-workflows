@@ -11,6 +11,8 @@ PASS=0
 FAIL=0
 ok()  { printf '  PASS  %s\n' "$1"; PASS=$((PASS + 1)); }
 bad() { printf '  FAIL  %s\n' "$1"; printf '        %s\n' "$2"; FAIL=$((FAIL + 1)); }
+# Only a clean miss (grep exit 1) counts as absent; an unreadable file does not.
+absent() { grep -F -q -- "$1" "$WF"; [ "$?" -eq 1 ]; }
 
 echo "grok-cli-pin.test.sh"
 
@@ -62,28 +64,32 @@ else
   bad "default model is grok-4.7" "$(grep -n 'default:' "$WF" | head -5 || true)"
 fi
 
-if grep -F -q 'id: turns' "$WF"; then
-  ok "size-aware turns step"
+if grep -F -q -- '--max-turns 100' "$WF"; then
+  ok "flat --max-turns 100"
 else
-  bad "size-aware turns step" "no id: turns"
+  bad "flat --max-turns 100" "literal 100-turn flag missing"
 fi
 
-if grep -F -q 't=$((50 + n * 3))' "$WF"; then
-  ok "turn formula 50 + 3*n"
-else
-  bad "turn formula 50 + 3*n" "formula missing"
-fi
+for gone in 'id: turns' 'steps.turns' '50 + n * 3' '50 + 3' 'MAX_TURNS' '-gt 80'; do
+  if absent "$gone"; then
+    ok "size-aware turn step removed: no '$gone'"
+  else
+    bad "size-aware turn step removed: no '$gone'" "$(grep -n -F -- "$gone" "$WF")"
+  fi
+done
 
-if grep -F -q 'if [ "${t}" -gt 80 ]' "$WF"; then
-  ok "turn cap 80"
+GROK_TIMEOUT="$(awk '/^  grok-review:[[:space:]]*$/ { on = 1; next } on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit } on { print }' "$WF" \
+  | awk '/^    #/ { note = note $0 "\n"; next } /^    timeout-minutes:/ { printf "%s%s\n", note, $0; exit } { note = "" }')"
+if printf '%s\n' "$GROK_TIMEOUT" | grep -q -E '^    timeout-minutes: 30[[:space:]]*$'; then
+  ok "grok-review timeout is 30 minutes"
 else
-  bad "turn cap 80" "cap missing"
+  bad "grok-review timeout is 30 minutes" "${GROK_TIMEOUT:-no job-level timeout-minutes}"
 fi
-
-if grep -F -q 'MAX_TURNS: ${{ steps.turns.outputs.n }}' "$WF" && grep -F -q -- '--max-turns "$MAX_TURNS"' "$WF"; then
-  ok "turns output reaches --max-turns"
+if printf '%s\n' "$GROK_TIMEOUT" | grep '^    #' | grep -q -E '(^|[^0-9])30 min' \
+  && printf '%s\n' "$GROK_TIMEOUT" | grep '^    #' | grep -q -E '(^|[^0-9])100 turns'; then
+  ok "timeout comment states 30 minutes and 100 turns"
 else
-  bad "turns output reaches --max-turns" "MAX_TURNS / --max-turns not wired"
+  bad "timeout comment states 30 minutes and 100 turns" "${GROK_TIMEOUT:-no comment}"
 fi
 
 if grep -F -q -- '--no-auto-update' "$WF"; then
