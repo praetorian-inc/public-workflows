@@ -22,12 +22,17 @@ on:
       - 'test/claude-turns.test.sh'
       - 'test/grok-cli-pin.test.sh'
       - 'test/grok-graphify-tools.test.sh'
+      - 'test/install-graphify-mcp.test.sh'
+      - 'test/graphify-mcp-test-helpers.sh'
+      - 'test/codex-graphify-tools.test.sh'
+      - 'test/claude-graphify-tools.test.sh'
       - 'test/no-pr-graph-overlay.test.sh'
       - 'test/check-grok-skill-trace.test.sh'
       - 'test/check-graphify-use.test.sh'
       - 'test/agents-md-drift-comment.test.sh'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/smoke-graphify-mcp.sh'
   push:
     branches: [main]
     paths:
@@ -45,12 +50,17 @@ on:
       - 'test/claude-turns.test.sh'
       - 'test/grok-cli-pin.test.sh'
       - 'test/grok-graphify-tools.test.sh'
+      - 'test/install-graphify-mcp.test.sh'
+      - 'test/graphify-mcp-test-helpers.sh'
+      - 'test/codex-graphify-tools.test.sh'
+      - 'test/claude-graphify-tools.test.sh'
       - 'test/no-pr-graph-overlay.test.sh'
       - 'test/check-grok-skill-trace.test.sh'
       - 'test/check-graphify-use.test.sh'
       - 'test/agents-md-drift-comment.test.sh'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/smoke-graphify-mcp.sh'
 
 permissions:
   contents: read
@@ -112,6 +122,15 @@ jobs:
       - name: Unit-test Grok graphify tool allowlist (ENG-8335)
         run: bash test/grok-graphify-tools.test.sh
 
+      - name: Unit-test shared graphify MCP installer (LAB-8389)
+        run: bash test/install-graphify-mcp.test.sh
+
+      - name: Unit-test Codex graphify MCP config (LAB-8389)
+        run: bash test/codex-graphify-tools.test.sh
+
+      - name: Unit-test Claude graphify MCP config (LAB-8389)
+        run: bash test/claude-graphify-tools.test.sh
+
       - name: Unit-test no PR graph overlay
         run: bash test/no-pr-graph-overlay.test.sh
 
@@ -169,3 +188,24 @@ jobs:
         # shellcheck at warning+ severity: gate on real issues (injection, undefined
         # vars, expression errors), not pre-existing style nits (SC2006 backticks, etc.).
         run: actionlint -color -shellcheck="-S warning"
+
+  graphify-mcp-smoke:
+    name: graphify MCP smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@8d3c67de8e2fe68ef647c8db1e6a09f647780f40  # v2.19.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Smoke-test install-graphify-mcp + graphify.serve + Gemini/Codex config (LAB-8389)
+        run: bash test/smoke-graphify-mcp.sh
