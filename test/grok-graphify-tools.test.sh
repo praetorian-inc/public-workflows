@@ -7,6 +7,12 @@ set -uo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WF="$REPO_ROOT/.github/workflows/grok-code.yml"
+INSTALLER="$REPO_ROOT/.github/actions/stage-review-skills/install-graphify-mcp.sh"
+# shellcheck source=test/graphify-mcp-test-helpers.sh
+. "$REPO_ROOT/test/graphify-mcp-test-helpers.sh"
+
+T="$(mktemp -d "${TMPDIR:-/tmp}/grok-graphify.XXXXXX")" || { echo "ERROR: mktemp failed" >&2; exit 2; }
+trap 'T="${T:-}"; case "${T##*/}" in grok-graphify.?*) rm -rf -- "$T" ;; esac' EXIT
 
 PASS=0
 FAIL=0
@@ -57,22 +63,18 @@ else
   bad "neutralize planted graphify-out" "step missing"
 fi
 
-INSTALLER="$REPO_ROOT/.github/actions/stage-review-skills/install-graphify-mcp.sh"
-
 # Shared installer is invoked from the trusted _pw checkout before it is removed,
 # with a fail-open rm -rf graphify-out fallback if checkout failed.
-if awk '
-  /- name: Install graphify MCP server \(pinned, fail-open\)/ { in_step=1; step=NR; next }
-  /- name: Remove stage-script checkout/ { remove=NR; in_step=0 }
-  in_step && /- name: / { in_step=0 }
-  in_step && /_pw\/\.github\/actions\/stage-review-skills\/install-graphify-mcp\.sh/ { saw_script=1 }
-  in_step && /CHECKOUT_OK/ { saw_ok=1 }
-  in_step && /rm -rf graphify-out/ { saw_rm=1 }
-  END { exit(step && remove && step < remove && saw_script && saw_ok && saw_rm ? 0 : 1) }
-' "$WF"; then
+if workflow_wires_shared_installer "$WF"; then
   ok "installs graphify MCP server via shared _pw installer (fail-open)"
 else
   bad "installs graphify MCP server via shared _pw installer (fail-open)" "missing shared install-graphify-mcp.sh step, CHECKOUT_OK guard, or rm -rf graphify-out before Remove stage-script checkout"
+fi
+
+if workflow_uses_args_json "$WF"; then
+  ok "wires GRAPHIFY_ARGS_JSON from steps.graphify-mcp.outputs.args_json (not outputs.python)"
+else
+  bad "wires GRAPHIFY_ARGS_JSON from steps.graphify-mcp.outputs.args_json (not outputs.python)" "missing GRAPHIFY_ARGS_JSON wiring or legacy outputs.python remains"
 fi
 
 # shellcheck disable=SC2016  # literal installer text, not an expansion
@@ -93,10 +95,10 @@ else
   bad "denies Write and Edit" "missing write-side deny"
 fi
 
-if grep -F -q -- '-iname '\''.claude'\''' "$WF" && grep -F -q 'CLAUDE.md' "$WF" && grep -F -q '.mcp.json' "$WF"; then
-  ok "purge covers Claude compat + mcp.json"
+if purge_step_has_literals "$WF" "-iname '.claude'" "CLAUDE.md" "-iname '.mcp.json'"; then
+  ok "purge step covers Claude compat + .mcp.json"
 else
-  bad "purge covers Claude compat + mcp.json" "CLAUDE.md / .claude / .mcp.json missing from purge"
+  bad "purge step covers Claude compat + .mcp.json" "CLAUDE.md / -iname '.claude' / -iname '.mcp.json' missing inside Purge PR-supplied step"
 fi
 
 # Run Grok step body, from its name to the next step.
@@ -105,15 +107,16 @@ run_step="$(awk '/- name: Run Grok PR Review/ { on=1 } on && /- name: Sanitize r
 # shellcheck disable=SC2016  # literal workflow text, not an expansion
 if printf '%s\n' "$run_step" | grep -F -q '${GROK_HOME}/config.toml' &&
    printf '%s\n' "$run_step" | grep -F -q 'mcp_servers.graphify' &&
-   printf '%s\n' "$run_step" | grep -F -q 'graphify.serve'; then
-  ok "graphify MCP server registered in GROK_HOME/config.toml"
+   printf '%s\n' "$run_step" | grep -F -q 'python3 -I - "${GROK_HOME}/config.toml" "$GRAPHIFY_ARGS_JSON"' &&
+   config_step_consumes_args_json "$run_step" "$INSTALLER"; then
+  ok "graphify MCP server registered in GROK_HOME/config.toml via GRAPHIFY_ARGS_JSON"
 else
-  bad "graphify MCP server registered in GROK_HOME/config.toml" "config.toml write missing from Run Grok"
+  bad "graphify MCP server registered in GROK_HOME/config.toml via GRAPHIFY_ARGS_JSON" "config.toml write missing, lacks json.loads/isolation, or inline argv remains"
 fi
 
 if printf '%s\n' "$run_step" | grep -F -q 'command = "/usr/bin/env"' &&
-   printf '%s\n' "$run_step" | grep -F -q 'args = ["-i", "PATH=' &&
-   ! printf '%s\n' "$run_step" | grep -F -q 'mcp_servers.graphify.env'; then
+   ! printf '%s\n' "$run_step" | grep -F -q 'mcp_servers.graphify.env' &&
+   grep -F -q '"-i", "PATH=/usr/bin:/bin"' "$INSTALLER"; then
   ok "graphify server starts with a minimal env (env -i)"
 else
   bad "graphify server starts with a minimal env (env -i)" "Grok servers inherit the parent env, including XAI_API_KEY"
@@ -196,12 +199,49 @@ fi
 # sys.path, so a PR-planted json.py / graphify/ would run (with XAI_API_KEY
 # in the config writer's env, or as the MCP server itself).
 # shellcheck disable=SC2016  # literal workflow text, not an expansion
-if printf '%s\n' "$run_step" | grep -F -q 'python3 -I - "${GROK_HOME}/config.toml"' &&
-   printf '%s\n' "$run_step" | grep -F -q 'py, "-I", "-m", "graphify.serve"' &&
+if printf '%s\n' "$run_step" | grep -F -q 'python3 -I - "${GROK_HOME}/config.toml" "$GRAPHIFY_ARGS_JSON"' &&
+   grep -F -q 'py, "-I", "-m", "graphify.serve"' "$INSTALLER" &&
    grep -F -q '"$py" -I -c '\''import importlib.metadata' "$INSTALLER"; then
   ok "workspace python runs isolated (-I): config writer, server, install check"
 else
   bad "workspace python runs isolated (-I): config writer, server, install check" "a python invocation in the PR workspace lacks -I"
+fi
+
+# Extract and execute the real Python TOML writer against a gnarly GRAPHIFY_ARGS_JSON
+# containing spaces, single quotes, and double quotes, validating with tomllib.
+printf '%s\n' "$run_step" | awk '
+  /python3 -I - "\$\{GROK_HOME\}\/config\.toml" "\$GRAPHIFY_ARGS_JSON"/ { on = 1; next }
+  on && /^[[:space:]]*PY$/ { exit }
+  on { sub(/^          /, ""); print }
+' > "$T/write_cfg.py"
+
+if [ ! -s "$T/write_cfg.py" ]; then
+  bad "extracted Grok config writer is non-empty" "extraction produced empty file"
+else
+  ok "extracted Grok config writer is non-empty"
+fi
+
+synth_args="$(synthetic_graphify_args_json)"
+if python3 -I "$T/write_cfg.py" "$T/config.toml" "$synth_args" &&
+   python3 -I - "$T/config.toml" "$synth_args" <<'PY'
+import json, sys, tomllib
+
+raw = open(sys.argv[1], encoding="utf-8").read()
+expected_args = json.loads(sys.argv[2])
+data = tomllib.loads(raw)
+g = data["mcp_servers"]["graphify"]
+assert g["command"] == "/usr/bin/env", g
+assert g["args"] == expected_args, (g["args"], expected_args)
+assert "o'home dir" in g["args"][2], g["args"][2]
+assert 'dir "quoted"' in g["args"][-1] and "o'reilly" in g["args"][-1], g["args"][-1]
+assert g["enabled"] is True
+assert g["startup_timeout_sec"] == 60
+assert g["tool_timeout_sec"] == 60
+PY
+then
+  ok "generated Grok config.toml round-trips spaces, single quotes, and double quotes cleanly under tomllib"
+else
+  bad "generated Grok config.toml round-trips spaces, single quotes, and double quotes cleanly under tomllib" "TOML parse or assertions failed"
 fi
 
 echo

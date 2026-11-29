@@ -9,6 +9,8 @@ set -uo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WF="$REPO_ROOT/.github/workflows/gemini-code.yml"
 INSTALLER="$REPO_ROOT/.github/actions/stage-review-skills/install-graphify-mcp.sh"
+# shellcheck source=test/graphify-mcp-test-helpers.sh
+. "$REPO_ROOT/test/graphify-mcp-test-helpers.sh"
 
 PASS=0
 FAIL=0
@@ -63,25 +65,23 @@ else
   bad "neutralize planted graphify-out" "step missing"
 fi
 
-if grep -F -q '.mcp.json' "$WF"; then
-  ok "purge removes PR-supplied .mcp.json"
+if purge_step_has_literals "$WF" "-iname '.mcp.json'"; then
+  ok "purge step removes PR-supplied .mcp.json"
 else
-  bad "purge removes PR-supplied .mcp.json" "missing .mcp.json in purge"
+  bad "purge step removes PR-supplied .mcp.json" "missing -iname '.mcp.json' inside Purge PR-supplied step"
 fi
 
 # Shared MCP installer runs from trusted _pw checkout before Remove stage-script checkout.
-if awk '
-  /- name: Install graphify MCP server \(pinned, fail-open\)/ { in_step=1; step=NR; next }
-  /- name: Remove stage-script checkout/ { remove=NR; in_step=0 }
-  in_step && /- name: / { in_step=0 }
-  in_step && /_pw\/\.github\/actions\/stage-review-skills\/install-graphify-mcp\.sh/ { saw_script=1 }
-  in_step && /CHECKOUT_OK/ { saw_ok=1 }
-  in_step && /rm -rf graphify-out/ { saw_rm=1 }
-  END { exit(step && remove && step < remove && saw_script && saw_ok && saw_rm ? 0 : 1) }
-' "$WF"; then
+if workflow_wires_shared_installer "$WF"; then
   ok "installs graphify MCP server via shared _pw installer (fail-open)"
 else
   bad "installs graphify MCP server via shared _pw installer (fail-open)" "missing shared installer wiring or rm -rf graphify-out before Remove stage-script checkout"
+fi
+
+if workflow_uses_args_json "$WF"; then
+  ok "wires GRAPHIFY_ARGS_JSON from steps.graphify-mcp.outputs.args_json (not outputs.python)"
+else
+  bad "wires GRAPHIFY_ARGS_JSON from steps.graphify-mcp.outputs.args_json (not outputs.python)" "missing GRAPHIFY_ARGS_JSON wiring or legacy outputs.python remains"
 fi
 
 if grep -F -q 'environmentVariableRedaction' "$WF"; then
@@ -91,16 +91,12 @@ else
 fi
 
 run_step="$(awk '/- name: Run Gemini PR Review/ { on=1; print; next } on && /- name: / { exit } on { print }' "$WF")"
-# shellcheck disable=SC2016  # literal installer text
-if grep -F -q 'python3 -I - .gemini/settings.json' <<<"$run_step" &&
-   grep -F -q '"command": "/usr/bin/env"' <<<"$run_step" &&
-   grep -F -q '"-i",' <<<"$run_step" &&
-   grep -F -q '"graphify.serve"' <<<"$run_step" &&
-   grep -F -q '"-I",' <<<"$run_step" &&
-   grep -F -q '"$py" -I -c '\''import importlib.metadata' "$INSTALLER"; then
-  ok "graphify MCP server uses /usr/bin/env -i and python -I isolation"
+# shellcheck disable=SC2016  # literal workflow text
+if grep -F -q 'python3 -I - .gemini/settings.json "$GRAPHIFY_ARGS_JSON"' <<<"$run_step" &&
+   config_step_consumes_args_json "$run_step" "$INSTALLER"; then
+  ok "graphify MCP config consumes GRAPHIFY_ARGS_JSON via python3 -I and /usr/bin/env without inline argv"
 else
-  bad "graphify MCP server uses /usr/bin/env -i and python -I isolation" "missing env -i or python -I isolation"
+  bad "graphify MCP config consumes GRAPHIFY_ARGS_JSON via python3 -I and /usr/bin/env without inline argv" "missing json.loads/isolation or inline argv remains"
 fi
 
 if grep -F -q 'FORMAT=querylog' <<<"$run_step" &&
@@ -310,28 +306,26 @@ awk -v start="cat > .gemini/settings.json <<'SETTINGS_EOF'" '
   on { print }
 ' "$WF" > "$DT/settings.json"
 printf '%s\n' "$run_step" | awk '
-  /python3 -I - \.gemini\/settings\.json/ { on = 1; next }
+  /python3 -I - \.gemini\/settings\.json "\$GRAPHIFY_ARGS_JSON"/ { on = 1; next }
   on && /^[[:space:]]*PY$/ { exit }
   on { sub(/^          /, ""); print }
 ' > "$DT/inject.py"
-if HOME=/tmp/fakehome GRAPHIFY_QUERY_LOG=/tmp/q.jsonl python3 -I "$DT/inject.py" "$DT/settings.json" /opt/venv/bin/python /ws/graphify-out/graph.json &&
-   python3 -I - "$DT/settings.json" <<'PY'
+if [ ! -s "$DT/inject.py" ]; then
+  bad "extracted Gemini settings injector is non-empty" "extraction produced empty file"
+else
+  ok "extracted Gemini settings injector is non-empty"
+fi
+synth_args="$(synthetic_graphify_args_json)"
+if python3 -I "$DT/inject.py" "$DT/settings.json" "$synth_args" &&
+   python3 -I - "$DT/settings.json" "$synth_args" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1], encoding="utf-8"))
+expected_args = json.loads(sys.argv[2])
 g = s["mcpServers"]["graphify"]
 assert g["command"] == "/usr/bin/env", g
-assert g["args"] == [
-    "-i",
-    "PATH=/usr/bin:/bin",
-    "HOME=/tmp/fakehome",
-    "GRAPHIFY_QUERY_LOG=/tmp/q.jsonl",
-    "GRAPHIFY_QUERY_LOG_ENABLE=1",
-    "/opt/venv/bin/python",
-    "-I",
-    "-m",
-    "graphify.serve",
-    "/ws/graphify-out/graph.json",
-], g["args"]
+assert g["args"] == expected_args, (g["args"], expected_args)
+assert "o'home dir" in g["args"][2], g["args"][2]
+assert 'dir "quoted"' in g["args"][-1] and "o'reilly" in g["args"][-1], g["args"][-1]
 assert g["trust"] is True
 assert g["timeout"] == 60000
 assert g["includeTools"] == [
@@ -343,9 +337,9 @@ assert "run_shell_command" not in s["tools"]["core"]
 assert "run_shell_command" in s["tools"]["exclude"]
 PY
 then
-  ok "extracted settings injector produces valid mcpServers.graphify JSON"
+  ok "extracted settings injector round-trips gnarly args into valid mcpServers.graphify JSON"
 else
-  bad "extracted settings injector produces valid mcpServers.graphify JSON" "generated settings.json failed validation"
+  bad "extracted settings injector round-trips gnarly args into valid mcpServers.graphify JSON" "generated settings.json failed validation"
 fi
 
 echo

@@ -650,7 +650,7 @@ jobs:
           SKILL_IDS: ${{ steps.stage-skills.outputs.invocations }}
           PURGED_NOTE: ${{ steps.purged.outputs.note }}
           CALLER_PROMPT: ${{ inputs.prompt }}
-          GRAPHIFY_PY: ${{ steps.graphify-mcp.outputs.python }}
+          GRAPHIFY_ARGS_JSON: ${{ steps.graphify-mcp.outputs.args_json }}
           GRAPHIFY_QUERY_LOG: ${{ runner.temp }}/graphify-queries.jsonl
         run: |
           set -euo pipefail
@@ -688,27 +688,16 @@ jobs:
             }
           }
           SETTINGS_EOF
-          if [ -s graphify-out/graph.json ] && [ -n "${GRAPHIFY_PY}" ]; then
-            python3 -I - .gemini/settings.json "$GRAPHIFY_PY" "${GITHUB_WORKSPACE}/graphify-out/graph.json" <<'PY'
-          import json, os, sys
-          settings_path, py, graph = sys.argv[1:4]
+          if [ -s graphify-out/graph.json ] && [ -n "${GRAPHIFY_ARGS_JSON}" ]; then
+            python3 -I - .gemini/settings.json "$GRAPHIFY_ARGS_JSON" <<'PY'
+          import json, sys
+          settings_path, args_raw = sys.argv[1:3]
           with open(settings_path, encoding="utf-8") as fh:
               data = json.load(fh)
           data["mcpServers"] = {
               "graphify": {
                   "command": "/usr/bin/env",
-                  "args": [
-                      "-i",
-                      "PATH=/usr/bin:/bin",
-                      "HOME=" + os.environ["HOME"],
-                      "GRAPHIFY_QUERY_LOG=" + os.environ["GRAPHIFY_QUERY_LOG"],
-                      "GRAPHIFY_QUERY_LOG_ENABLE=1",
-                      py,
-                      "-I",
-                      "-m",
-                      "graphify.serve",
-                      graph,
-                  ],
+                  "args": json.loads(args_raw),
                   "timeout": 60000,
                   "trust": True,
                   "includeTools": [

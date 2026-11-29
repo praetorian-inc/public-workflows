@@ -9,6 +9,8 @@ set -uo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 WF="$REPO_ROOT/.github/workflows/claude-code.yml"
 INSTALLER="$REPO_ROOT/.github/actions/stage-review-skills/install-graphify-mcp.sh"
+# shellcheck source=test/graphify-mcp-test-helpers.sh
+. "$REPO_ROOT/test/graphify-mcp-test-helpers.sh"
 
 PASS=0
 FAIL=0
@@ -65,25 +67,23 @@ else
   bad "both primary and refusal-retry steps pass inline --mcp-config" "expected 2 occurrences, found $mcp_flag_count"
 fi
 
-if grep -F -q '.mcp.json' "$WF"; then
-  ok "purge removes PR-supplied .mcp.json"
+if purge_step_has_literals "$WF" "-iname '.mcp.json'"; then
+  ok "purge step removes PR-supplied .mcp.json"
 else
-  bad "purge removes PR-supplied .mcp.json" "missing .mcp.json in purge"
+  bad "purge step removes PR-supplied .mcp.json" "missing -iname '.mcp.json' inside Purge PR-supplied step"
 fi
 
 # Shared installer wired in _pw window before Remove stage-script checkout.
-if awk '
-  /- name: Install graphify MCP server \(pinned, fail-open\)/ { in_step=1; step=NR; next }
-  /- name: Remove stage-script checkout/ { remove=NR; in_step=0 }
-  in_step && /- name: / { in_step=0 }
-  in_step && /_pw\/\.github\/actions\/stage-review-skills\/install-graphify-mcp\.sh/ { saw_script=1 }
-  in_step && /CHECKOUT_OK/ { saw_ok=1 }
-  in_step && /rm -rf graphify-out/ { saw_rm=1 }
-  END { exit(step && remove && step < remove && saw_script && saw_ok && saw_rm ? 0 : 1) }
-' "$WF"; then
+if workflow_wires_shared_installer "$WF"; then
   ok "installs graphify MCP server via shared _pw installer (fail-open)"
 else
   bad "installs graphify MCP server via shared _pw installer (fail-open)" "missing shared installer wiring or rm -rf graphify-out before Remove stage-script checkout"
+fi
+
+if workflow_uses_args_json "$WF"; then
+  ok "wires GRAPHIFY_ARGS_JSON from steps.graphify-mcp.outputs.args_json (not outputs.python)"
+else
+  bad "wires GRAPHIFY_ARGS_JSON from steps.graphify-mcp.outputs.args_json (not outputs.python)" "missing GRAPHIFY_ARGS_JSON wiring or legacy outputs.python remains"
 fi
 
 # GRAPHIFY_QUERY_LOG is no longer leaked into GITHUB_ENV (passes only via env -i to graphify.serve).
@@ -95,36 +95,41 @@ else
 fi
 
 cfg_step="$(awk '/- name: Configure graphify MCP server and reset query log/ { on=1; print; next } on && /- name: / { exit } on { print }' "$WF")"
-# shellcheck disable=SC2016  # literal workflow/installer text
-if grep -F -q 'python3 -I - "$GRAPHIFY_PY"' <<<"$cfg_step" &&
-   grep -F -q '"/usr/bin/env"' <<<"$cfg_step" &&
-   grep -F -q '"-i",' <<<"$cfg_step" &&
-   grep -F -q '"-I",' <<<"$cfg_step" &&
-   grep -F -q '"graphify.serve"' <<<"$cfg_step" &&
-   grep -F -q '"$py" -I -c '\''import importlib.metadata' "$INSTALLER"; then
-  ok "MCP config uses /usr/bin/env -i and python -I isolation"
+# shellcheck disable=SC2016  # literal workflow text
+if grep -F -q 'python3 -I - "$GRAPHIFY_ARGS_JSON"' <<<"$cfg_step" &&
+   config_step_consumes_args_json "$cfg_step" "$INSTALLER"; then
+  ok "MCP config consumes GRAPHIFY_ARGS_JSON via python3 -I and /usr/bin/env without inline argv"
 else
-  bad "MCP config uses /usr/bin/env -i and python -I isolation" "missing isolation flags"
+  bad "MCP config consumes GRAPHIFY_ARGS_JSON via python3 -I and /usr/bin/env without inline argv" "missing json.loads/isolation or inline argv remains"
 fi
 
 # Extract and run the real Python MCP config generator.
 printf '%s\n' "$cfg_step" | awk '
-  /python3 -I - "\$GRAPHIFY_PY"/ { on = 1; next }
+  /python3 -I - "\$GRAPHIFY_ARGS_JSON"/ { on = 1; next }
   on && /^[[:space:]]*PY$/ { exit }
   on { sub(/^          /, ""); print }
 ' > "$T/gen_mcp.py"
 
-mkdir -p "$T/o'reilly/graphify-out"
-printf '{"nodes":[]}\n' > "$T/o'reilly/graphify-out/graph.json"
+if [ ! -s "$T/gen_mcp.py" ]; then
+  bad "extracted Claude MCP JSON generator is non-empty" "extraction produced empty file"
+else
+  ok "extracted Claude MCP JSON generator is non-empty"
+fi
 
-out_present="$(HOME="/tmp/o'home" python3 -I "$T/gen_mcp.py" "/opt/venv/bin/python" "$T/o'reilly/graphify-out/graph.json" "/tmp/rt/graphify-queries.jsonl")"
-out_missing="$(HOME="/tmp/o'home" python3 -I "$T/gen_mcp.py" "/opt/venv/bin/python" "$T/absent.json" "/tmp/rt/graphify-queries.jsonl")"
-out_nopy="$(HOME="/tmp/o'home" python3 -I "$T/gen_mcp.py" "" "$T/o'reilly/graphify-out/graph.json" "/tmp/rt/graphify-queries.jsonl")"
+graph_path="$T/o'reilly/dir \"quoted\"/graphify-out/graph.json"
+mkdir -p -- "$(dirname -- "$graph_path")"
+printf '{"nodes":[]}\n' > "$graph_path"
+synth_args="$(synthetic_graphify_args_json "$graph_path")"
 
-if python3 -I - "$out_present" "$out_missing" "$out_nopy" "$T/o'reilly/graphify-out/graph.json" <<'PY'
+out_present="$(python3 -I "$T/gen_mcp.py" "$synth_args" "$graph_path")"
+out_missing="$(python3 -I "$T/gen_mcp.py" "$synth_args" "$T/absent.json")"
+out_noargs="$(python3 -I "$T/gen_mcp.py" "" "$graph_path")"
+
+if python3 -I - "$out_present" "$out_missing" "$out_noargs" "$synth_args" "$graph_path" <<'PY'
 import json, shlex, sys
 
-present, missing, nopy, graph = sys.argv[1:5]
+present, missing, noargs, expected_args_raw, graph = sys.argv[1:6]
+expected_args = json.loads(expected_args_raw)
 assert "\n" not in present, "must be single line"
 assert "'" not in present, "must escape single quotes for single-quoted claude_args"
 # Simulate single-quoted --mcp-config '<value>' parsing.
@@ -133,25 +138,17 @@ assert toks[0] == "--mcp-config" and toks[2] == "--strict-mcp-config", toks
 cfg = json.loads(toks[1])
 g = cfg["mcpServers"]["graphify"]
 assert g["command"] == "/usr/bin/env", g
-assert g["args"] == [
-    "-i",
-    "PATH=/usr/bin:/bin",
-    "HOME=/tmp/o'home",
-    "GRAPHIFY_QUERY_LOG=/tmp/rt/graphify-queries.jsonl",
-    "GRAPHIFY_QUERY_LOG_ENABLE=1",
-    "/opt/venv/bin/python",
-    "-I",
-    "-m",
-    "graphify.serve",
-    graph,
-], g["args"]
+assert g["args"] == expected_args, (g["args"], expected_args)
+assert g["args"][-1] == graph, g["args"][-1]
+assert "o'home dir" in g["args"][2], g["args"][2]
+assert 'dir "quoted"' in g["args"][-1] and "o'reilly" in g["args"][-1], g["args"][-1]
 assert missing == '{"mcpServers":{}}', missing
-assert nopy == '{"mcpServers":{}}', nopy
+assert noargs == '{"mcpServers":{}}', noargs
 PY
 then
-  ok "extracted MCP JSON generator handles present/absent/single-quoted paths cleanly"
+  ok "extracted MCP JSON generator round-trips spaces, single quotes, and double quotes cleanly"
 else
-  bad "extracted MCP JSON generator handles present/absent/single-quoted paths cleanly" "present=[$out_present] missing=[$out_missing] nopy=[$out_nopy]"
+  bad "extracted MCP JSON generator round-trips spaces, single quotes, and double quotes cleanly" "present=[$out_present] missing=[$out_missing] noargs=[$out_noargs]"
 fi
 
 echo
