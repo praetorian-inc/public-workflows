@@ -1,8 +1,13 @@
 name: Repin public-workflows
 
-# Non-callable. On an annotated v* tag, peel that tag and open one grouped
-# pull request per eligible praetorian-inc repository. workflow_dispatch is
-# strict: an invalid tag fails the job. Tag pushes are not strict.
+# Non-callable. After Auto Tag succeeds, this file runs from the default
+# branch — not from the tagged commit — so a tag push cannot execute workflow
+# code with the app secret. A raw tag push does not run this workflow. The job
+# finds the annotated stable tag on the Auto Tag commit and opens one grouped
+# pull request per eligible praetorian-inc repository. workflow_dispatch applies
+# a named tag and is strict: an invalid tag fails the job. The Auto Tag path
+# is not strict. If that commit has no annotated stable tag, the job exits 0
+# and does not call the repin program.
 #
 # Repository secrets only: REPIN_APP_ID and REPIN_APP_PRIVATE_KEY. Do not
 # create organization secrets of these names. App slug: praetorian-ci-repin.
@@ -13,9 +18,12 @@ name: Repin public-workflows
 # not bypass rulesets on default branches.
 
 on:
-  push:
-    tags:
-      - "v*"
+  # zizmor: ignore[dangerous-triggers]  # workflow file is the default-branch copy: checkout is that branch, not the triggering SHA; head_sha only selects an annotated stable tag and is not executed
+  workflow_run:
+    workflows:
+      - "Auto Tag"
+    types:
+      - completed
   workflow_dispatch:
     inputs:
       tag:
@@ -45,6 +53,7 @@ jobs:
     name: Repin caller repositories
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     permissions:
       contents: read
     steps:
@@ -54,8 +63,61 @@ jobs:
           egress-policy: audit
           disable-sudo-and-containers: true
 
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch tags
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+
+      - name: Resolve annotated stable tag
+        id: repin-tag
+        if: github.event_name == 'workflow_run'
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          stable_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            printf '%s\n' "Auto Tag head SHA is not a 40-character hex commit id; not repinning." >&2
+            exit 1
+          fi
+          head_sha="$(printf '%s' "$HEAD_SHA" | tr '[:upper:]' '[:lower:]')"
+          matches=()
+          list="$(git for-each-ref --format='%(objecttype)%09%(*objectname)%09%(refname:short)' refs/tags)"
+          while IFS=$'\t' read -r objecttype peeled name; do
+            [[ "$objecttype" == "tag" ]] || continue
+            [[ "$peeled" == "$head_sha" ]] || continue
+            [[ "$name" =~ $stable_re ]] || continue
+            matches+=("$name")
+          done <<< "$list"
+          if [[ "${#matches[@]}" -eq 0 ]]; then
+            printf 'No annotated stable tag points at %s; skipping repin.\n' "$head_sha"
+            printf 'found=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          chosen="$(printf '%s\n' "${matches[@]}" | sort -V | tail -n 1)"
+          if [[ ! "$chosen" =~ $stable_re ]]; then
+            printf '%s\n' "Resolved tag is not a stable version; not repinning." >&2
+            exit 1
+          fi
+          if [[ "${#matches[@]}" -gt 1 ]]; then
+            printf 'Multiple annotated stable tags point at the Auto Tag commit; using %s.\n' "$chosen"
+          else
+            printf 'Repin tag: %s\n' "$chosen"
+          fi
+          printf 'found=true\n' >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$chosen" >> "$GITHUB_OUTPUT"
+
       - name: Mint repin app token
         id: app-token
+        if: github.event_name == 'workflow_dispatch' || steps.repin-tag.outputs.found == 'true'
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0 # zizmor: ignore[github-app] token scope bounded by praetorian-ci-repin App install
         with:
           app-id: ${{ secrets.REPIN_APP_ID }}
@@ -65,16 +127,11 @@ jobs:
           permission-pull-requests: write
           permission-workflows: write
 
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
       - name: Repin
+        if: github.event_name == 'workflow_dispatch' || steps.repin-tag.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          REPIN_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          REPIN_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || steps.repin-tag.outputs.tag }}
           REPIN_SOURCE_ROOT: ${{ github.workspace }}
           REPIN_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
           REPIN_ALLOW_MAJOR: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_major_bump && 'true' || 'false' }}

@@ -743,18 +743,56 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(github.create_calls, [])
         self.assertEqual(github.update_calls, [])
 
-    def test_foreign_branch_is_paused_and_not_written(self):
-        github = MemoryGitHub(
-            self.files(),
-            ref="e" * 40,
-            compare={"commits": [{"author_login": "human"}], "truncated": False},
+    def test_foreign_commits_pause_only_while_a_pull_request_is_open(self):
+        # A leftover chore/repin-public-workflows branch with foreign commits
+        # and no open pull request is replaced. Pause only while a pull request
+        # is open, so a squash-merged pull request whose branch was not deleted
+        # does not block later tags.
+        foreign = {"commits": [{"author_login": "human"}], "truncated": False}
+        open_pr = [{"number": 4, "title": "open", "body": "", "merged": False}]
+        cases = (
+            ("open pull request", open_pr, False, "paused"),
+            ("leftover branch dry-run", None, True, "succeeded"),
+            ("leftover branch apply", None, False, "succeeded"),
         )
-        result = self.process(github)
-        self.assertEqual(result.status, "paused")
-        self.assertEqual(github.commit_calls, [])
-        self.assertEqual(github.create_calls, [])
-        self.assertEqual(github.update_calls, [])
-        self.assertEqual(github.ref_writes, [])
+        for name, open_prs, dry_run, status in cases:
+            with self.subTest(name=name):
+                github = MemoryGitHub(
+                    self.files(),
+                    open_prs=open_prs,
+                    ref="e" * 40,
+                    compare=foreign,
+                )
+                result = self.process(github, dry_run=dry_run)
+                self.assertEqual(result.status, status, result.detail)
+                if status == "paused":
+                    self.assertIn("foreign commits", result.detail)
+                    self.assertEqual(github.commit_calls, [])
+                    self.assertEqual(github.create_calls, [])
+                    self.assertEqual(github.update_calls, [])
+                    self.assertEqual(github.ref_writes, [])
+                elif dry_run:
+                    self.assertTrue(
+                        result.detail.startswith("dry-run would create")
+                        or result.detail.startswith("dry-run would update"),
+                        result.detail,
+                    )
+                    self.assertNotIn("foreign", result.detail)
+                    self.assertNotIn("refus", result.detail)
+                    self.assertEqual(github.commit_calls, [])
+                    self.assertEqual(github.create_calls, [])
+                    self.assertEqual(github.update_calls, [])
+                    self.assertEqual(github.ref_writes, [])
+                else:
+                    self.assertNotIn("foreign", result.detail)
+                    self.assertNotIn("refus", result.detail)
+                    self.assertEqual(len(github.commit_calls), 1)
+                    self.assertEqual(github.commit_calls[0]["branch"], repin.REPIN_BRANCH)
+                    self.assertEqual(len(github.create_calls), 1)
+                    self.assertEqual(github.create_calls[0]["head"], repin.REPIN_BRANCH)
+                    self.assertEqual(github.update_calls, [])
+                    self.assertIn(repin.REPIN_REF, github.ref_writes)
+                    self.assertNotIn("refs/heads/main", github.ref_writes)
 
     def test_dry_run_writes_nothing(self):
         github = MemoryGitHub(self.files())

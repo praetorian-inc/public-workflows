@@ -78,8 +78,10 @@ here):
   ``.github/workflows/``, or is exactly ``.github/dependabot.yml`` or
   ``.github/repin-public-workflows.yml``. Any other path keeps today's check.
   An empty diff is not an exemption.
-- A non-callable workflow (no ``workflow_call``) runs on annotated ``v*`` tag
-  pushes and ``workflow_dispatch``. Job permissions stay ``contents: read``
+- A non-callable workflow (no ``workflow_call``) runs from the default
+  branch after Auto Tag succeeds (``workflow_run`` on that workflow's
+  ``completed`` event), and on ``workflow_dispatch``. A raw tag push does not
+  run it. Job permissions stay ``contents: read``
   (the workflow ``GITHUB_TOKEN`` is not the app token). It reads repository
   secrets ``REPIN_APP_ID`` and ``REPIN_APP_PRIVATE_KEY`` only — do not create
   organization secrets of these names. It mints a GitHub App token with
@@ -88,8 +90,9 @@ here):
   and does not set an empty ``repositories`` list. It checks out this
   repository with ``persist-credentials: false`` and ``fetch-depth: 0``, and
   does not pass the app token into checkout or into a reusable workflow.
-  ``GH_TOKEN`` for the program step is the app token output. Tag pushes call
-  the program with ``REPIN_TAG=${{ github.ref_name }}`` and strict false.
+  ``GH_TOKEN`` for the program step is the app token output. The Auto Tag path
+  finds the annotated stable tag on the Auto Tag commit and calls the program
+  with that tag and strict false. It does not use ``github.ref_name``.
   ``workflow_dispatch`` passes the input tag, ``--strict``, and the dispatch
   dry-run / allow-major flags. App slug: ``praetorian-ci-repin``. Do not
   enable automatic merging. Do not bypass rulesets on default branches.
@@ -402,12 +405,20 @@ def _paths_changed(source_root: str, pin_sha: str, target_sha: str, paths: list[
     return bool(proc.stdout.strip())
 
 
+def _action_directory(path: str) -> str:
+    """A file under ``.github/actions/<name>/`` stands for that whole action."""
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[0] == ".github" and parts[1] == "actions" and parts[2]:
+        return "/".join(parts[:3])
+    return path
+
+
 def _referenced_local_paths(text: str) -> list[str]:
     paths: list[str] = []
     for match in _LOCAL_WORKFLOW_USES.finditer(text):
         paths.append(match.group(1).rstrip("'\""))
     for match in _LOCAL_ACTION_PATH.finditer(text):
-        path = match.group(1).rstrip("'\".,)")
+        path = _action_directory(match.group(1).rstrip("'\".,)"))
         if path not in paths:
             paths.append(path)
     return paths
@@ -869,6 +880,19 @@ def _ignore_region(lines: list[str], start: int, end: int) -> tuple[int, int, in
     return ignore_at, region_end, key_indent
 
 
+def _flow_dependency_names(flow: str) -> list[str]:
+    names: list[str] = []
+    for match in re.finditer(
+        r"dependency-name\s*:\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s,}\]]+))",
+        flow,
+    ):
+        raw = next(group for group in match.groups() if group is not None)
+        name = _scalar(raw)
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
 def insert_dependabot_ignore(text: str, *, dependency_name: str) -> str | None:
     lines = text.splitlines()
     spans = _github_actions_spans(lines)
@@ -896,15 +920,17 @@ def insert_dependabot_ignore(text: str, *, dependency_name: str) -> str | None:
         ignore_at, region_end, key_indent = region
         ignore_code = _code_line(lines[ignore_at]).strip()
         pad = " " * key_indent
-        if re.match(r"ignore\s*:\s*\[\s*\]\s*$", ignore_code):
+        flow = re.match(r"ignore\s*:\s*(\[.*\])\s*$", ignore_code)
+        if flow:
+            names = _flow_dependency_names(flow.group(1))
+            if dependency_name not in names:
+                names.append(dependency_name)
             edits.append(
                 (
                     ignore_at,
                     1,
-                    [
-                        f"{pad}ignore:",
-                        f'{pad}  - dependency-name: "{dependency_name}"',
-                    ],
+                    [f"{pad}ignore:"]
+                    + [f'{pad}  - dependency-name: "{name}"' for name in names],
                 )
             )
             continue
@@ -1128,7 +1154,8 @@ class GhGitHub:
         try:
             data = self._api("GET", f"repos/{full_name}/git/ref/heads/{quote(branch, safe='/')}")
         except GitHubError as exc:
-            if exc.status == 404:
+            # An empty repository answers 409, not 404, on the git ref API.
+            if exc.status in {404, 409}:
                 return None
             raise
         return _ref_object_sha(data)
@@ -1357,7 +1384,7 @@ def _close_pin_only_dependabot(
     if public:
         violation = public_text_violation(CLOSE_COMMENT, private_names)
         if violation:
-            return f"skipped dependabot close: {violation}"
+            return "skipped dependabot close"
     for pr in github.list_open_prs(full_name):
         if pr.get("user_login") != "dependabot[bot]":
             continue
@@ -1539,7 +1566,9 @@ def _sync_existing(
     public = _is_public_repo(repo)
     default_branch = repo.get("default_branch") or "main"
     existing = github.ref_sha(full, REPIN_BRANCH)
-    if open_pr is not None or existing is not None:
+    # A leftover branch after a squash or rebase merge has no open pull request.
+    # Pause only while a pull request is open; otherwise replace the branch.
+    if open_pr is not None:
         try:
             compare = github.compare(full, default_branch, REPIN_BRANCH)
         except GitHubError as exc:

@@ -1265,7 +1265,7 @@ Use [ratchet](https://github.com/sethvargo/ratchet) to auto-pin.
 
 ## Automated repin
 
-Annotated `vX.Y.Z` tags on this repository run `repin-public-workflows.yml`. The program peels the tag to a commit SHA and opens one grouped pull request per eligible `praetorian-inc` repository, on branch `chore/repin-public-workflows`. It does not merge, does not enable automatic merging, and does not bypass rulesets on default branches. Prerelease tags, lightweight tags, and major bumps are skipped unless a manual dispatch sets allow-major. A manual dispatch that names a bad tag fails.
+After the Auto Tag workflow succeeds, `repin-public-workflows.yml` runs from the default branch. It finds the annotated stable `vX.Y.Z` tag on that commit, peels the tag to a commit SHA, and opens one grouped pull request per eligible `praetorian-inc` repository, on branch `chore/repin-public-workflows`. It does not merge, does not enable automatic merging, and does not bypass rulesets on default branches. A raw tag push does not run this workflow. A manual tag is applied with `workflow_dispatch`. Prerelease tags, lightweight tags, and major bumps are skipped unless that manual dispatch sets allow-major. A manual dispatch that names a bad tag fails.
 
 **Opt out** with `.github/repin-public-workflows.yml` in the caller:
 
@@ -1281,7 +1281,7 @@ freeze:
 
 - `leaderboard-metrics.yml` and `leaderboard-backfill.yml` (OIDC `job_workflow_ref` is locked)
 - `version-bump.yml` when the caller triggers on `pull_request` (push-only callers may update)
-- `ts-ci.yml` when the caller sets `enable-private-deps: true` and does not set a non-empty `private-deps-repos`
+- `ts-ci.yml` and `ts-release.yml` when the caller sets `enable-private-deps: true` and does not set a non-empty `private-deps-repos`
 
 **Repositories never opened:** archived repos, forks, template repos, sandbox repos (`sandbox`, `sandbox-*`, `*-sandbox`, `*-sandbox-*`), and `praetorian-inc/public-workflows` itself.
 
