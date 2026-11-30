@@ -31,6 +31,7 @@ on:
       - 'test/check-graphify-use.test.sh'
       - 'test/agents-md-drift-comment.test.sh'
       - 'test/claude-direct-review.test.sh'
+      - 'test/review-publication.test.mjs'
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
@@ -61,6 +62,7 @@ on:
       - 'test/check-graphify-use.test.sh'
       - 'test/agents-md-drift-comment.test.sh'
       - 'test/claude-direct-review.test.sh'
+      - 'test/review-publication.test.mjs'
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
@@ -154,6 +156,9 @@ jobs:
 
       - name: Install PyYAML
         run: pip install "PyYAML==6.0.2"
+
+      - name: Unit-test publication receipts from all four review workflows
+        run: node --test test/review-publication.test.mjs
 
       - name: Unit-test Claude two-job direct review posting and hardening
         run: bash test/claude-direct-review.test.sh

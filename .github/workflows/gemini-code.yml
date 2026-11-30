@@ -279,6 +279,7 @@ jobs:
 
     outputs:
       review_output: ${{ steps.sanitize.outputs.review }}
+      review_head_sha: ${{ steps.context.outputs.head_sha }}
       empty_scope: ${{ steps.context.outputs.empty_scope }}
       failure_kind: ${{ steps.failclass.outputs.kind }}
       served_models: ${{ steps.gemini.outputs.served }}
@@ -338,6 +339,8 @@ jobs:
           REVIEW_EXCLUDE_PATHSPECS: ${{ inputs.review_exclude_pathspecs }}
         run: |
           set -euo pipefail
+          head_sha="$(git rev-parse --verify HEAD^2)"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           # Runs immediately after checkout, before any other setup: no token and no network here — the depth-2 merge-ref
           # checkout already has the merge commit and both parents locally, so the
           # commit-to-commit diff is fully deterministic and offline (the agent
@@ -1037,6 +1040,7 @@ jobs:
         if: ${{ needs.gemini-review.result == 'success' && needs.gemini-review.outputs.review_output != '' }}
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         env:
+          REVIEW_HEAD_SHA: ${{ needs.gemini-review.outputs.review_head_sha }}
           GEMINI_REVIEW: ${{ needs.gemini-review.outputs.review_output }}
           GEMINI_SERVED: ${{ needs.gemini-review.outputs.served_models }}
         with:
@@ -1046,10 +1050,16 @@ jobs:
               console.log('No review message to post — skipping.');
               return;
             }
-            await github.rest.pulls.createReview({
+            const commitId = (process.env.REVIEW_HEAD_SHA || '').trim();
+            if (!/^[0-9a-f]{40}$/i.test(commitId)) {
+              core.setFailed('Missing or invalid review_head_sha — refusing to post unpinned PR review.');
+              return;
+            }
+            const { data: review } = await github.rest.pulls.createReview({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.payload.pull_request.number,
+              commit_id: commitId,
               body: [
                 '## Gemini Review',
                 '',
@@ -1060,6 +1070,18 @@ jobs:
               ].join('\n'),
               event: 'COMMENT',
             });
+            if (!Number.isSafeInteger(review.id) || review.id <= 0 || review.commit_id !== commitId) {
+              core.setFailed('GitHub returned an unexpected review ID or commit.');
+              return;
+            }
+            core.notice(JSON.stringify({
+              reviewer: 'gemini',
+              pull_number: context.payload.pull_request.number,
+              head_sha: review.commit_id,
+              run_id: process.env.GITHUB_RUN_ID,
+              run_attempt: process.env.GITHUB_RUN_ATTEMPT,
+              review_id: review.id,
+            }), { title: 'review-publication-v1' });
 
       - name: Post empty-scope skip notice
         if: ${{ needs.gemini-review.result == 'success' && needs.gemini-review.outputs.empty_scope == 'true' }}
