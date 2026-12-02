@@ -34,6 +34,7 @@ on:
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/version-check.test.sh'
       - 'test/smoke-graphify-mcp.sh'
   push:
     branches: [main]
@@ -64,6 +65,7 @@ on:
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/version-check.test.sh'
       - 'test/smoke-graphify-mcp.sh'
 
 permissions:
@@ -166,6 +168,9 @@ jobs:
 
       - name: Unit-test the Linear issue id check (LAB-4594)
         run: bash test/linear-id-required.test.sh
+
+      - name: Unit-test version-check dependabot workflow-only exemption (LAB-8464)
+        run: bash test/version-check.test.sh
 
       - name: Install zizmor
         env:
