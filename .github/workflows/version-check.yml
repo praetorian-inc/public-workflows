@@ -45,7 +45,39 @@ jobs:
           persist-credentials: false
 
       - name: Check version was bumped
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
+          export LC_ALL=C
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            BASE_REF="${PR_BASE_REF:-main}"
+            if git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}" >/dev/null; then
+              diff_file=$(mktemp)
+              trap 'rm -f -- "$diff_file"' EXIT
+              if git diff --no-renames -z --name-only "refs/remotes/origin/${BASE_REF}...HEAD" -- >"$diff_file"; then
+                workflow_only=true
+                file_count=0
+                while IFS= read -r -d '' changed; do
+                  file_count=$((file_count + 1))
+                  case "$changed" in
+                    *$'\n'*|*$'\r'*) workflow_only=false; break ;;
+                  esac
+                  if [[ ! "$changed" =~ ^\.github/workflows/[^/]+\.ya?ml$ ]]; then
+                    workflow_only=false
+                    break
+                  fi
+                done <"$diff_file"
+                if [ "$file_count" -gt 0 ] && [ "$workflow_only" = true ]; then
+                  echo "Exempt: dependabot[bot] PR modifies only .github/workflows/*.y(a)ml (${file_count} file(s))."
+                  exit 0
+                fi
+              fi
+            fi
+          fi
+
           BASE_VERSION=$(git show origin/main:.claude-plugin/plugin.json | jq -r '.version')
           PR_VERSION=$(jq -r '.version' .claude-plugin/plugin.json)
 
