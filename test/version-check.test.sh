@@ -106,14 +106,12 @@ fi
 # ── Test fixture helpers ─────────────────────────────────────────────────────
 CASE_N=0
 
-# new_repo <with_pkg_json> [base_branch]
-# Creates a bare origin + clone with .claude-plugin/plugin.json at 1.0.0 and
-# prints the clone path.
+# new_repo <dir_path> <with_pkg_json> [base_branch]
+# Creates a bare origin + clone with .claude-plugin/plugin.json at 1.0.0.
 new_repo() {
-  local with_pkg="$1"
-  local base_branch="${2:-main}"
-  CASE_N=$((CASE_N + 1))
-  local root="$WORKDIR/case-${CASE_N}"
+  local root="$1"
+  local with_pkg="$2"
+  local base_branch="${3:-main}"
   local origin="$root/origin.git"
   local clone="$root/repo"
   mkdir -p "$root"
@@ -132,7 +130,13 @@ new_repo() {
   git -C "$clone" commit -q -m "base"
   git -C "$clone" push -q -u origin "$base_branch"
   git -C "$clone" checkout -q -b pr-branch
-  printf '%s' "$clone"
+}
+
+mkcase() {
+  CASE_N=$((CASE_N + 1))
+  local root="$WORKDIR/case-${CASE_N}"
+  new_repo "$root" "$@"
+  R="$root/repo"
 }
 
 run_case() {
@@ -175,148 +179,148 @@ run_case() {
 section "dependabot[bot] workflow-only exemption — positive cases"
 
 # 1. Single .yml workflow update
-r=$(new_repo no)
-printf 'name: CI\n# bumped\n' > "$r/.github/workflows/ci.yml"
-git -C "$r" add -A && git -C "$r" commit -q -m "bump ci.yml"
+mkcase no
+printf 'name: CI\n# bumped\n' > "$R/.github/workflows/ci.yml"
+git -C "$R" add -A && git -C "$R" commit -q -m "bump ci.yml"
 run_case "dependabot[bot] PR modifying only .github/workflows/ci.yml passes" \
-  "$r" 0 "Exempt: dependabot\[bot\] PR modifies only \.github/workflows/\*\.y\(a\)ml \(1 file\(s\)\)" \
+  "$R" 0 "Exempt: dependabot\[bot\] PR modifies only \.github/workflows/\*\.y\(a\)ml \(1 file\(s\)\)" \
   "pull_request" "dependabot[bot]" "main"
 
 # 2. Multiple .yml and .yaml workflow updates
-r=$(new_repo yes)
-printf 'name: CI\n# bumped\n' > "$r/.github/workflows/ci.yml"
-printf 'name: Release\n' > "$r/.github/workflows/release.yaml"
-git -C "$r" add -A && git -C "$r" commit -q -m "bump workflows"
+mkcase yes
+printf 'name: CI\n# bumped\n' > "$R/.github/workflows/ci.yml"
+printf 'name: Release\n' > "$R/.github/workflows/release.yaml"
+git -C "$R" add -A && git -C "$R" commit -q -m "bump workflows"
 run_case "dependabot[bot] PR modifying multiple .yml and .yaml workflows passes" \
-  "$r" 0 "Exempt:.*\(2 file\(s\)\)" \
+  "$R" 0 "Exempt:.*\(2 file\(s\)\)" \
   "pull_request" "dependabot[bot]" "main"
 
 # 3. Non-main base ref
-r=$(new_repo no "release/v1")
-printf 'name: CI\n# bumped\n' > "$r/.github/workflows/ci.yml"
-git -C "$r" add -A && git -C "$r" commit -q -m "bump on release branch"
+mkcase no "release/v1"
+printf 'name: CI\n# bumped\n' > "$R/.github/workflows/ci.yml"
+git -C "$R" add -A && git -C "$R" commit -q -m "bump on release branch"
 run_case "dependabot[bot] PR against non-main base branch passes when workflow-only" \
-  "$r" 0 "Exempt:" \
+  "$R" 0 "Exempt:" \
   "pull_request" "dependabot[bot]" "release/v1"
 
 section "dependabot[bot] exemption — negative / fail-closed cases"
 
 # 4. Mixed diff: workflow + source code
-r=$(new_repo no)
-printf 'name: CI\n# bumped\n' > "$r/.github/workflows/ci.yml"
-printf 'export const x = 2\n' > "$r/src/app.ts"
-git -C "$r" add -A && git -C "$r" commit -q -m "mixed code"
+mkcase no
+printf 'name: CI\n# bumped\n' > "$R/.github/workflows/ci.yml"
+printf 'export const x = 2\n' > "$R/src/app.ts"
+git -C "$R" add -A && git -C "$R" commit -q -m "mixed code"
 run_case "dependabot[bot] mixed diff (workflow + src/app.ts) fails version check" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 5. Mixed diff: workflow + plugin manifest (unbumped)
-r=$(new_repo no)
-printf 'name: CI\n# bumped\n' > "$r/.github/workflows/ci.yml"
-printf '{"name":"demo-edited","version":"1.0.0"}\n' > "$r/.claude-plugin/plugin.json"
-git -C "$r" add -A && git -C "$r" commit -q -m "mixed manifest"
+mkcase no
+printf 'name: CI\n# bumped\n' > "$R/.github/workflows/ci.yml"
+printf '{"name":"demo-edited","version":"1.0.0"}\n' > "$R/.claude-plugin/plugin.json"
+git -C "$R" add -A && git -C "$R" commit -q -m "mixed manifest"
 run_case "dependabot[bot] mixed diff (workflow + plugin.json) fails version check" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 6. Mixed diff: workflow + package.json
-r=$(new_repo yes)
-printf 'name: CI\n# bumped\n' > "$r/.github/workflows/ci.yml"
-printf '{"name":"demo","version":"1.0.0","dependencies":{"a":"1.0.0"}}\n' > "$r/package.json"
-git -C "$r" add -A && git -C "$r" commit -q -m "mixed package.json"
+mkcase yes
+printf 'name: CI\n# bumped\n' > "$R/.github/workflows/ci.yml"
+printf '{"name":"demo","version":"1.0.0","dependencies":{"a":"1.0.0"}}\n' > "$R/package.json"
+git -C "$R" add -A && git -C "$R" commit -q -m "mixed package.json"
 run_case "dependabot[bot] mixed diff (workflow + package.json) fails version check" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 7. .github/dependabot.yml (outside .github/workflows/)
-r=$(new_repo no)
-printf 'version: 2\n' > "$r/.github/dependabot.yml"
-git -C "$r" add -A && git -C "$r" commit -q -m "edit dependabot.yml"
+mkcase no
+printf 'version: 2\n' > "$R/.github/dependabot.yml"
+git -C "$R" add -A && git -C "$R" commit -q -m "edit dependabot.yml"
 run_case "dependabot[bot] editing .github/dependabot.yml is NOT exempt" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 8. Nested subdirectory under .github/workflows/
-r=$(new_repo no)
-mkdir -p "$r/.github/workflows/sub"
-printf 'name: Nested\n' > "$r/.github/workflows/sub/nested.yml"
-git -C "$r" add -A && git -C "$r" commit -q -m "nested workflow file"
+mkcase no
+mkdir -p "$R/.github/workflows/sub"
+printf 'name: Nested\n' > "$R/.github/workflows/sub/nested.yml"
+git -C "$R" add -A && git -C "$R" commit -q -m "nested workflow file"
 run_case "dependabot[bot] editing .github/workflows/sub/nested.yml is NOT exempt" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 9. Non-YAML file inside .github/workflows/
-r=$(new_repo no)
-printf 'notes\n' > "$r/.github/workflows/README.md"
-git -C "$r" add -A && git -C "$r" commit -q -m "non-yaml in workflows"
+mkcase no
+printf 'notes\n' > "$R/.github/workflows/README.md"
+git -C "$R" add -A && git -C "$R" commit -q -m "non-yaml in workflows"
 run_case "dependabot[bot] editing .github/workflows/README.md is NOT exempt" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 10. Rename from src/app.ts into .github/workflows/sneaky.yml (--no-renames catches deletion)
-r=$(new_repo no)
-git -C "$r" mv src/app.ts .github/workflows/sneaky.yml
-git -C "$r" commit -q -m "rename code into workflows"
+mkcase no
+git -C "$R" mv src/app.ts .github/workflows/sneaky.yml
+git -C "$R" commit -q -m "rename code into workflows"
 run_case "dependabot[bot] renaming src/app.ts -> .github/workflows/sneaky.yml is NOT exempt" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 11. Empty diff (0 changed files)
-r=$(new_repo no)
-git -C "$r" commit -q --allow-empty -m "empty commit"
+mkcase no
+git -C "$R" commit -q --allow-empty -m "empty commit"
 run_case "dependabot[bot] empty diff fails closed (NOT exempt)" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]" "main"
 
 # 12. Human author editing only .github/workflows/ci.yml
-r=$(new_repo no)
-printf 'name: CI\n# human edit\n' > "$r/.github/workflows/ci.yml"
-git -C "$r" add -A && git -C "$r" commit -q -m "human workflow edit"
+mkcase no
+printf 'name: CI\n# human edit\n' > "$R/.github/workflows/ci.yml"
+git -C "$R" add -A && git -C "$R" commit -q -m "human workflow edit"
 run_case "human author modifying only .github/workflows/ci.yml is NOT exempt" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "octocat" "main"
 
 # 13. Lookalike bot author name
-r=$(new_repo no)
-printf 'name: CI\n# spoof\n' > "$r/.github/workflows/ci.yml"
-git -C "$r" add -A && git -C "$r" commit -q -m "lookalike author"
+mkcase no
+printf 'name: CI\n# spoof\n' > "$R/.github/workflows/ci.yml"
+git -C "$R" add -A && git -C "$R" commit -q -m "lookalike author"
 run_case "lookalike author dependabot[bot]2 is NOT exempt" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "pull_request" "dependabot[bot]2" "main"
 
 # 14. Non-pull_request event (e.g., push)
-r=$(new_repo no)
-printf 'name: CI\n# push\n' > "$r/.github/workflows/ci.yml"
-git -C "$r" add -A && git -C "$r" commit -q -m "workflow edit"
+mkcase no
+printf 'name: CI\n# push\n' > "$R/.github/workflows/ci.yml"
+git -C "$R" add -A && git -C "$R" commit -q -m "workflow edit"
 run_case "non-pull_request event (push) by dependabot[bot] is NOT exempt" \
-  "$r" 1 "plugin\.json version not bumped" \
+  "$R" 1 "plugin\.json version not bumped" \
   "push" "dependabot[bot]" "main"
 
 section "Normal version-check behaviour preserved"
 
 # 15. Human PR bumping plugin.json (no package.json)
-r=$(new_repo no)
-printf '{"name":"demo","version":"1.0.1"}\n' > "$r/.claude-plugin/plugin.json"
-git -C "$r" add -A && git -C "$r" commit -q -m "bump 1.0.1"
+mkcase no
+printf '{"name":"demo","version":"1.0.1"}\n' > "$R/.claude-plugin/plugin.json"
+git -C "$R" add -A && git -C "$R" commit -q -m "bump 1.0.1"
 run_case "normal PR bumping plugin.json passes" \
-  "$r" 0 "Version bumped: 1\.0\.0 -> 1\.0\.1" \
+  "$R" 0 "Version bumped: 1\.0\.0 -> 1\.0\.1" \
   "pull_request" "octocat" "main"
 
 # 16. Human PR bumping plugin.json + matching package.json
-r=$(new_repo yes)
-printf '{"name":"demo","version":"1.0.1"}\n' > "$r/.claude-plugin/plugin.json"
-printf '{"name":"demo","version":"1.0.1"}\n' > "$r/package.json"
-git -C "$r" add -A && git -C "$r" commit -q -m "bump both 1.0.1"
+mkcase yes
+printf '{"name":"demo","version":"1.0.1"}\n' > "$R/.claude-plugin/plugin.json"
+printf '{"name":"demo","version":"1.0.1"}\n' > "$R/package.json"
+git -C "$R" add -A && git -C "$R" commit -q -m "bump both 1.0.1"
 run_case "normal PR bumping plugin.json + matching package.json passes" \
-  "$r" 0 "package\.json version matches plugin\.json: 1\.0\.1" \
+  "$R" 0 "package\.json version matches plugin\.json: 1\.0\.1" \
   "pull_request" "octocat" "main"
 
 # 17. Human PR bumping plugin.json with mismatched package.json
-r=$(new_repo yes)
-printf '{"name":"demo","version":"1.0.1"}\n' > "$r/.claude-plugin/plugin.json"
-git -C "$r" add -A && git -C "$r" commit -q -m "bump plugin only"
+mkcase yes
+printf '{"name":"demo","version":"1.0.1"}\n' > "$R/.claude-plugin/plugin.json"
+git -C "$R" add -A && git -C "$R" commit -q -m "bump plugin only"
 run_case "normal PR with package.json mismatch still fails" \
-  "$r" 1 "package\.json version \(1\.0\.0\) does not match plugin\.json version \(1\.0\.1\)" \
+  "$R" 1 "package\.json version \(1\.0\.0\) does not match plugin\.json version \(1\.0\.1\)" \
   "pull_request" "octocat" "main"
 
 printf '\n  passed: %d   failed: %d\n' "$PASS" "$FAIL"

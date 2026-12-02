@@ -54,10 +54,10 @@ jobs:
           export LC_ALL=C
           if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
             BASE_REF="${PR_BASE_REF:-main}"
-            if git rev-parse --verify --quiet -- "origin/${BASE_REF}^{commit}" >/dev/null; then
+            if git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}" >/dev/null; then
               diff_file=$(mktemp)
               trap 'rm -f -- "$diff_file"' EXIT
-              if git diff --no-renames -z --name-only "origin/${BASE_REF}...HEAD" -- >"$diff_file"; then
+              if git diff --no-renames -z --name-only "refs/remotes/origin/${BASE_REF}...HEAD" -- >"$diff_file"; then
                 workflow_only=true
                 file_count=0
                 while IFS= read -r -d '' changed; do
