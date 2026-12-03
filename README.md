@@ -1044,7 +1044,7 @@ To migrate: change the trigger from `pull_request` to `push`, pin to the v3.0.0 
 
 ### `version-check.yml` — (deprecated, remove from migrated repos)
 
-Validated PR version bumps in the old PR-based model. Obsolete with post-merge bumping — the bump workflow handles both files atomically. Remove from repos that have migrated to `version-bump.yml` v3.0.0+.
+Validated PR version bumps in the old PR-based model. Obsolete with post-merge bumping — the bump workflow handles both files atomically. Remove from repos that have migrated to `version-bump.yml` v3.0.0+. As of `v2.21.29`, `pull_request` runs authored by `dependabot[bot]` whose diff modifies only top-level `.github/workflows/*.y(a)ml` files are exempt from the version-bump check (never code, plugin manifests, or mixed diffs).
 
 ### `version-set.yml` — Manual version override
 
@@ -1262,6 +1262,68 @@ uses: praetorian-inc/public-workflows/.github/workflows/go-ci.yml@v1
 Use [ratchet](https://github.com/sethvargo/ratchet) to auto-pin.
 
 **`leaderboard-metrics.yml` has an extra coupling:** its callers' pinned SHA must also be listed in the AWS IAM trust for the metrics role (the trust matches the OIDC `job_workflow_ref` claim byte-for-byte), so pin bumps follow the coordinated runbook in that workflow's header ([ENG-4164](https://linear.app/praetorianlabs/issue/ENG-4164)) rather than a plain `uses:` edit. The former `@main` exception is closed; during the ENG-4164 migration window the trust temporarily accepts both `@refs/heads/main` and the pinned SHA until the fleet is rolled.
+
+## Keeping pins up to date (Dependabot & release cadence)
+
+Routine `public-workflows` SHA repinning across consumer repositories is owned by **GitHub Dependabot** with a human merge gate — no custom fleet-updater bot and no org-wide `workflows: write` GitHub App token.
+
+### Two-tier operating cadence
+
+| Release tier | Rollout path | Merge gate |
+|---|---|---|
+| **Routine releases** (default) | Grouped Dependabot opens one `public-workflows` PR per caller repo on its scheduled run (Monday weekly by default; `daily` optional for `<24h` pickup), bypassing the third-party cooldown. | Human review & merge (no auto-merge on workflow updates). |
+| **Urgent security releases** | Manually dogfood the newly tagged SHA on primary caller repositories first to verify behavior end-to-end, then let Dependabot sweep the remaining fleet (or trigger a Dependabot check run on high-priority repos). | Human review & merge. |
+
+Dependabot natively writes peeled 40-character commit SHAs, updates clean `# vX.Y.Z` inline comments (passing `verify-pins.yml`), is exempt from `linear-id-required.yml`, and (as of `v2.21.29`) is exempt from `version-check.yml` when a PR modifies only `.github/workflows/*.y(a)ml`.
+
+### Reference `.github/dependabot.yml` block
+
+Add this `github-actions` update entry to each consumer repo's `.github/dependabot.yml` (if the repo also defines local composite actions, replace `directory: "/"` with `directories: ["/", "/.github/actions/*"]`):
+
+```yaml
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+      exclude:
+        - "praetorian-inc/public-workflows*"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      public-workflows:
+        patterns:
+          - "praetorian-inc/public-workflows*"
+      third-party-actions-minor-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "praetorian-inc/public-workflows*"
+        update-types:
+          - "minor"
+          - "patch"
+      third-party-actions-major:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "praetorian-inc/public-workflows*"
+        update-types:
+          - "major"
+    ignore:
+      # Required on any repo calling leaderboard reusables (OIDC job_workflow_ref IAM SHA lock):
+      - dependency-name: "praetorian-inc/public-workflows/.github/workflows/leaderboard-metrics.yml"
+      - dependency-name: "praetorian-inc/public-workflows/.github/workflows/leaderboard-backfill.yml"
+```
+
+### Caller hygiene rules
+
+- **Keep the trailing `*` on `"praetorian-inc/public-workflows*"`:** Dependabot's `github-actions` ecosystem names reusable workflows by their full workflow path (e.g., `praetorian-inc/public-workflows/.github/workflows/go-ci.yml`). Omitting `*` silently fails to match reusable workflow callers, while exact subpath entries in `ignore:` selectively hold individual workflows such as `leaderboard-metrics.yml`.
+- **No trailing prose on `uses:` lines:** Keep the inline comment strictly to `# vX.Y.Z` and move explanatory notes onto a comment line above `uses:`. Dependabot only rewrites `# vX.Y.Z` when the version is the final token on the line; trailing prose causes Dependabot to bump the SHA while leaving the version comment stale (failing `verify-pins.yml`).
+- **Hold unmigrated legacy contracts explicitly:** Repos still calling legacy breaking-contract workflows (such as PR-open `v2.x` `version-bump.yml` or pre-migration `ts-ci.yml` without `private-deps-repos`) must list those exact workflow paths under `ignore:` until migrated.
+- **Dependabot secrets for private-dependency CI:** Workflows triggered by `dependabot[bot]` pull requests receive **Dependabot secrets**, not Actions secrets. Any `pull_request` CI workflow that requires credentials to fetch private dependencies (e.g., `PLUGIN_CI_APP_ID` / `PLUGIN_CI_PRIVATE_KEY` or a private-repo token) must have those credentials provisioned in Dependabot secrets as well.
 
 ## Contributing
 
