@@ -233,7 +233,8 @@ run_step "x" "y" ""
 for want in "Branch name" "yourname/eng-1234-short-description" "Copy git branch name" \
             "Title" "ENG-1234: Fix the export button" \
             "Body" "Fixes ENG-1234" "A bare id in the body is not enough" \
-            "Editing the title or the body runs this check again." "13T"; do
+            "Close and reopen the pull request, or push a commit." \
+            "only when the workflow lists edited." "13T"; do
   if printf '%s' "$OUT" | grep -qF -- "$want"; then
     ok "message names: $want"
   else
@@ -268,6 +269,27 @@ if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -q 'team-keys is empty'; then
 else
   bad "empty team-keys fails" "rc!=0 and the empty error" "rc=$RC, $OUT"
 fi
+
+section "Org gate contract"
+python3 - "$REPO_ROOT/.github/workflows/linear-id-org-gate.yml" <<'PY' || { echo "ERROR: org gate contract check failed" >&2; exit 1; }
+import sys, yaml
+path = sys.argv[1]
+text = open(path).read()
+wf = yaml.safe_load(text)
+trigger = wf.get("on", wf.get(True)) or {}
+job = wf["jobs"]["linear-issue"]
+assert list(wf["jobs"]) == ["linear-issue"]
+assert set(trigger) == {"pull_request", "merge_group"}
+assert job["if"] == (
+    "github.event_name == 'pull_request' && "
+    "(github.event.pull_request.head.repo.full_name == github.repository || "
+    "github.event.repository.visibility != 'public')"
+)
+assert job["uses"] == "praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@60dc71506f5435fe4d1f8389f7e5af7f806d65f2"
+assert "60dc71506f5435fe4d1f8389f7e5af7f806d65f2  # v2.21.30" in text
+print("org gate contract ok")
+PY
+ok "org gate pins v2.21.30 and exempts only public cross-repository pull requests"
 
 printf '\n  passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
