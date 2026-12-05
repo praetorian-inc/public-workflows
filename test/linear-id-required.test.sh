@@ -90,6 +90,7 @@ want = {
     "TITLE": "${{ github.event.pull_request.title }}",
     "BODY": "${{ github.event.pull_request.body }}",
     "AUTHOR": "${{ github.event.pull_request.user.login }}",
+    "IS_FORK": "${{ github.event.pull_request.head.repo.fork }}",
     "TEAM_KEYS": "${{ inputs.team-keys }}",
     "EXEMPT_AUTHORS": "${{ inputs.exempt-authors }}",
 }
@@ -133,6 +134,7 @@ run_step() {
       AUTHOR="${4:-octocat}" \
       TEAM_KEYS="${6-$DEFAULT_KEYS}" \
       EXEMPT_AUTHORS="${7-dependabot[bot]}" \
+      IS_FORK="${8-}" \
       bash -e "$WORKDIR/check.sh" 2>&1
   )"
   RC=$?
@@ -211,6 +213,13 @@ else
   bad "the second login in a space-separated exempt-authors" "rc=0 and the exempt line" "rc=$RC, $OUT"
 fi
 expect_fail "empty exempt-authors exempts no one" "dependabot/x" "Bump vite" "" "dependabot[bot]" "pull_request" "$DEFAULT_KEYS" ""
+
+run_step "no-ticket" "Fix typo" "No issue here." "outsider" "pull_request" "$DEFAULT_KEYS" "" "true"
+if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q 'Head repository is a fork'; then
+  ok "a fork passes with no issue id"
+else
+  bad "a fork passes with no issue id" "rc=0 and the fork line" "rc=$RC, $OUT"
+fi
 
 # ── Failing pull requests ────────────────────────────────────────────────────
 section "No id, or a string that only looks like one, fails"
@@ -315,6 +324,10 @@ check("org gate TEAM_KEYS matches the callable default",
 check("org gate EXEMPT_AUTHORS matches the callable default",
       genv.get("EXEMPT_AUTHORS") == (cinputs.get("exempt-authors") or {}).get("default"),
       (cinputs.get("exempt-authors") or {}).get("default"), genv.get("EXEMPT_AUTHORS"))
+cenv = (cstep or {}).get("env") or {}
+check("org gate IS_FORK uses the same expression as the callable",
+      genv.get("IS_FORK") == cenv.get("IS_FORK") == "${{ github.event.pull_request.head.repo.fork }}",
+      "${{ github.event.pull_request.head.repo.fork }}", genv.get("IS_FORK"))
 gate_text = (root / ".github/workflows/linear-id-org-gate.yml").read_text()
 check("org gate does not call an older callable pin",
       "uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@" not in gate_text,

@@ -47,6 +47,7 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
           BODY: ${{ github.event.pull_request.body }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
           TEAM_KEYS: 10T 13T 14T 3RD 5TH ACCEPT ART ATT CLO CUS ENG FIN FIR INF INF2 IOT LAB MAR OFFSEC OPS PEO PRO3 PROD PS PSL REP RT SAL SOF SUP SUPTEST
           EXEMPT_AUTHORS: "dependabot[bot]"
         run: |
@@ -60,6 +61,11 @@ jobs:
               exit 1
               ;;
           esac
+
+          if [ "$IS_FORK" = "true" ]; then
+            echo "Head repository is a fork. No Linear issue is required."
+            exit 0
+          fi
 
           keys=""
           for key in $TEAM_KEYS; do
