@@ -712,11 +712,11 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 
 ### `linear-id-org-gate.yml` — org ruleset workflow
 
-Calls `linear-id-required.yml`. A same-repository pull request must name an issue. A pull request from any other repository does not. On a private repository that is an insider bypass: only someone with access can open a fork pull request.
+Calls `linear-id-required.yml` at `v2.21.30`. A pull request must name an issue, except a pull request into a public repository from a different repository. Private and internal repositories are not exempt. That pin still says an edit re-runs the check. Bump it to the release that contains the corrected sentence before enabling the ruleset.
 
 Do not add admins to `bypass_actors`. Add the `praetorian-ci-version-bumper` app (Integration ID `3393916`) with bypass mode `always`. A required workflow blocks direct pushes, and that app pushes version bumps to the default branch.
 
-This workflow does not run on `edited`. After adding the issue id, close and reopen the pull request, or push a commit. Target `~DEFAULT_BRANCH` only, and pin the ruleset to a commit SHA.
+A ruleset workflow ignores `types` and does not run on `edited`. After adding the issue id, close and reopen the pull request, or push a commit. Target `~DEFAULT_BRANCH` only, and pin the ruleset to a commit SHA.
 
 ### `agents-md-drift.yml` — instruction-file drift detection (AGENTS.md / CLAUDE.md)
 
