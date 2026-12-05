@@ -712,13 +712,11 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 
 ### `linear-id-org-gate.yml` — org ruleset workflow
 
-Calls `linear-id-required.yml` at a pinned SHA. It does not copy the check.
+Calls `linear-id-required.yml`. A same-repository pull request must name an issue. A pull request from any other repository does not. On a private repository that is an insider bypass: only someone with access can open a fork pull request.
 
-A same-repository pull request must name an issue. A pull request whose head repository is a different repository passes without one. That is `head.repo.full_name != github.repository`, the same comparison `preflight.yml` uses. `head.repo.fork` is the wrong flag: a repository that was itself forked reports `fork: true` on its own pull requests. On a private repository this exemption is an insider bypass, because only someone with access can open a fork pull request. It exists so external contributors on public repositories are not stuck.
+Do not add admins to `bypass_actors`. Add the `praetorian-ci-version-bumper` app (Integration ID `3393916`) with bypass mode `always`. A required workflow blocks direct pushes, and that app pushes version bumps to the default branch.
 
-Do not add organization owners or the repository Admin role to `bypass_actors`. Add the `praetorian-ci-version-bumper` app (Integration ID `3393916`) with bypass mode `always`. A required workflow blocks direct pushes, and that app pushes version bumps to the default branch. A pull-request-only bypass does not let that push through.
-
-A ruleset workflow does not run on `edited`. After adding the issue id, close and reopen the pull request, or push a commit. On `merge_group` the gate passes: that event has no pull request object. Point the ruleset at this file, target `~DEFAULT_BRANCH` only, and pin the ruleset to a commit SHA.
+This workflow does not run on `edited`. After adding the issue id, close and reopen the pull request, or push a commit. Target `~DEFAULT_BRANCH` only, and pin the ruleset to a commit SHA.
 
 ### `agents-md-drift.yml` — instruction-file drift detection (AGENTS.md / CLAUDE.md)
 

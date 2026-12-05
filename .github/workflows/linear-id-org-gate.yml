@@ -1,17 +1,4 @@
 name: Linear issue id required
-# Org ruleset workflow. It calls linear-id-required.yml. It does not copy it.
-#
-# A ruleset workflow runs in the consumer repository, so the call is an absolute
-# pin, not uses: ./.github/workflows/. Composite uses: ./ resolves against the
-# caller (claude-code.yml). The pin is v2.21.30. Bump it when that callable changes.
-#
-# Same-repository pull requests run the callable. A pull request from another
-# repository does not. The comparison is the one preflight.yml already uses.
-#
-# Ruleset workflows do not run on edited. A green check stays green if the
-# title or body later drops the issue id. Close and reopen, or push a commit.
-# The callable's failure text still says an edit re-runs the check. That is
-# true for callers that list edited, and not for this file.
 
 on:
   pull_request:
@@ -22,27 +9,8 @@ permissions:
 
 jobs:
   linear-issue:
+    # A conditional skip reports success. Skipping the workflow would leave the check pending.
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@60dc71506f5435fe4d1f8389f7e5af7f806d65f2  # v2.21.30
     permissions:
       contents: read
-
-  other-repository:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Another repository needs no Linear issue
-        run: echo "Pull request is from another repository. No Linear issue is required."
-
-  merge-group:
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Ticket already required on the pull request
-        run: echo "merge_group has no pull request object. The pull request check already had to pass."

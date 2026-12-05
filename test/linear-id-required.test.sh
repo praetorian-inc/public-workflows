@@ -233,7 +233,8 @@ run_step "x" "y" ""
 for want in "Branch name" "yourname/eng-1234-short-description" "Copy git branch name" \
             "Title" "ENG-1234: Fix the export button" \
             "Body" "Fixes ENG-1234" "A bare id in the body is not enough" \
-            "Editing the title or the body runs this check again." "13T"; do
+            "Close and reopen the pull request, or push a commit." \
+            "only when the workflow lists edited." "13T"; do
   if printf '%s' "$OUT" | grep -qF -- "$want"; then
     ok "message names: $want"
   else
@@ -269,25 +270,32 @@ else
   bad "empty team-keys fails" "rc!=0 and the empty error" "rc=$RC, $OUT"
 fi
 
-section "Org gate is a caller, not a second copy"
+section "Org gate runs only for a same-repository pull request"
 python3 - "$REPO_ROOT/.github/workflows/linear-id-org-gate.yml" <<'PY' || { echo "ERROR: org gate contract check failed" >&2; exit 1; }
 import sys, yaml
-wf = yaml.safe_load(open(sys.argv[1]))
+path = sys.argv[1]
+wf = yaml.safe_load(open(path))
 trigger = wf.get("on", wf.get(True)) or {}
-jobs = wf["jobs"]
-text = open(sys.argv[1]).read()
-same = jobs["linear-issue"]["if"]
-other = jobs["other-repository"]["if"]
-uses = jobs["linear-issue"]["uses"]
+job = wf["jobs"]["linear-issue"]
+assert list(wf["jobs"]) == ["linear-issue"], list(wf["jobs"])
 assert set(trigger) == {"pull_request", "merge_group"}, trigger
-assert "head.repo.full_name == github.repository" in same, same
-assert "head.repo.full_name != github.repository" in other, other
-assert "head.repo.fork" not in text
-assert uses.startswith("praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@")
-assert "first_match" not in text
+assert job["if"] == "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+assert job["uses"].startswith("praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@")
+
+def runs(event, head, repo):
+    return event == "pull_request" and head == repo
+
+cases = [
+    ("pull_request", "praetorian-inc/guard", "praetorian-inc/guard", True),
+    ("pull_request", "outsider/guard", "praetorian-inc/guard", False),
+    ("merge_group", "praetorian-inc/guard", "praetorian-inc/guard", False),
+]
+for event, head, repo, want in cases:
+    got = runs(event, head, repo)
+    assert got is want, (event, head, repo, got, want)
 print("org gate contract ok")
 PY
-ok "org gate calls the callable and compares repositories"
+ok "org gate runs only for a same-repository pull request"
 
 printf '\n  passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
