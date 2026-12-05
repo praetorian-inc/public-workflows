@@ -1,0 +1,39 @@
+name: Linear issue id required
+# Org ruleset workflow. A repository ruleset injects this on pull_request (and
+# merge_group) in every targeted repo. It is not a caller template.
+#
+# The ticket rules live in linear-id-required.yml. This file only gives that
+# callable the pull_request trigger a ruleset workflow must declare, and a
+# merge_group pass so a merge queue does not wait on an event that has no pull
+# request title. The callable is pinned; bump the pin and the ruleset SHA together.
+#
+# Ruleset workflows ignore event filters and fire only the default activity
+# types (opened, synchronize, reopened). Editing a title or body does not
+# re-run this gate. Push any commit after adding the issue id.
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  linear-issue:
+    if: github.event_name == 'pull_request'
+    uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@60dc71506f5435fe4d1f8389f7e5af7f806d65f2  # v2.21.30
+    permissions:
+      contents: read
+
+  # merge_group carries a queue ref, not the pull request title or body.
+  # The pull_request run already had to pass before the pull request could
+  # enter a merge queue, so re-checking the ticket here would only stall the queue.
+  merge-group:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Ticket already required on the pull request
+        run: echo "merge_group has no pull request title. The ticket gate already had to pass on pull_request."
