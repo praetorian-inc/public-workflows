@@ -712,11 +712,15 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 
 ### `linear-id-org-gate.yml` — org ruleset workflow
 
-Same gate, injected by an organization ruleset instead of a per-repo caller. A failing run blocks the merge. Repository admins do not bypass it unless the ruleset lists them as bypass actors.
+Same gate, injected by an organization ruleset instead of a per-repo caller. A failing run blocks the merge. Do not add organization owners or the repository Admin role to `bypass_actors`.
 
-It calls `linear-id-required.yml` at a pinned SHA, so the rules above apply, including the `dependabot[bot]` exemption. A ruleset workflow cannot listen for `edited`. After adding the issue id to the title or body, push any commit so the check runs again. On `merge_group` the gate passes: that event has no pull request title, and the pull request run already had to pass before the pull request could enter a queue.
+One bypass actor is required. GitHub blocks direct pushes to a branch where a required workflow is enforced. `version-bump.yml` and `version-set.yml` push to the default branch as the `praetorian-ci-version-bumper` GitHub App (Integration ID `3393916`). Add that App with bypass mode `always`. A pull-request-only bypass does not let the push through. Repos that have not installed the App are unaffected.
 
-Point the ruleset at this file (`repository_id` of `praetorian-inc/public-workflows`, path `.github/workflows/linear-id-org-gate.yml`), target `~DEFAULT_BRANCH` only, and leave `bypass_actors` empty. Pin the ruleset to the commit SHA, not `main`.
+The file carries the same check script as `linear-id-required.yml`, including the `dependabot[bot]` exemption. It does not call an older pin of that callable: a ruleset workflow runs in the consumer repository, so a `uses:` pin would keep printing a stale failure hint until a later release. A ruleset workflow cannot listen for `edited`. On this pull request, removing the issue id from the title and body started no new run, and the previous success stayed on the same commit. Closing and reopening started a run that read the edited title and failed. After adding the issue id, close and reopen the pull request, or push a commit. Re-running the failed job is not that event. On `merge_group` the gate passes: that event has no pull request title, and the pull request run already had to pass before the pull request could enter a queue.
+
+Because the file declares `on: pull_request`, it also runs as an ordinary workflow in `public-workflows` itself. A ruleset that targets this repository runs it a second time.
+
+Point the ruleset at this file (`repository_id` of `praetorian-inc/public-workflows`, path `.github/workflows/linear-id-org-gate.yml`), target `~DEFAULT_BRANCH` only, and pin the ruleset to the commit SHA, not `main`.
 
 ### `agents-md-drift.yml` — instruction-file drift detection (AGENTS.md / CLAUDE.md)
 

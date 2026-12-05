@@ -2,14 +2,20 @@ name: Linear issue id required
 # Org ruleset workflow. A repository ruleset injects this on pull_request (and
 # merge_group) in every targeted repo. It is not a caller template.
 #
-# The ticket rules live in linear-id-required.yml. This file only gives that
-# callable the pull_request trigger a ruleset workflow must declare, and a
-# merge_group pass so a merge queue does not wait on an event that has no pull
-# request title. The callable is pinned; bump the pin and the ruleset SHA together.
+# The check script is the same run: block as linear-id-required.yml. It is
+# copied here, not called via uses:, because a ruleset workflow runs in the
+# consumer repository and a pin of an older callable would keep the old failure
+# hint. test/linear-id-required.test.sh fails if the two run blocks diverge.
 #
-# Ruleset workflows ignore event filters and fire only the default activity
-# types (opened, synchronize, reopened). Editing a title or body does not
-# re-run this gate. Push any commit after adding the issue id.
+# Ruleset workflows ignore event filters and fire only opened, synchronize,
+# and reopened. On praetorian-inc/public-workflows#233, removing the issue id
+# from the title and body started no new run, and the previous success stayed
+# on the same commit. Closing and reopening started a run that read the edited
+# title. A passing check is therefore not proof the title and body still name
+# an issue. Close and reopen, or push a commit, after adding the id.
+#
+# merge_group has no pull request title. That job passes. The pull_request run
+# already had to pass before a pull request could enter a queue.
 
 on:
   pull_request:
@@ -20,14 +26,107 @@ permissions:
 
 jobs:
   linear-issue:
+    name: Linear issue id
     if: github.event_name == 'pull_request'
-    uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@60dc71506f5435fe4d1f8389f7e5af7f806d65f2  # v2.21.30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@8d3c67de8e2fe68ef647c8db1e6a09f647780f40  # v2.19.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
 
-  # merge_group carries a queue ref, not the pull request title or body.
-  # The pull_request run already had to pass before the pull request could
-  # enter a merge queue, so re-checking the ticket here would only stall the queue.
+      - name: Check the pull request names a Linear issue
+        id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          TEAM_KEYS: 10T 13T 14T 3RD 5TH ACCEPT ART ATT CLO CUS ENG FIN FIR INF INF2 IOT LAB MAR OFFSEC OPS PEO PRO3 PROD PS PSL REP RT SAL SOF SUP SUPTEST
+          EXEMPT_AUTHORS: "dependabot[bot]"
+        run: |
+          set -f  # the lists below are split on whitespace; [bot] must not glob
+          export LC_ALL=C  # ids are ASCII; the same character classes here and in the test
+
+          case "$EVENT_NAME" in
+            pull_request|pull_request_target) ;;
+            *)
+              echo "::error::Call linear-id-required.yml from a pull_request trigger. This run is a ${EVENT_NAME} event, which has no pull request to read."
+              exit 1
+              ;;
+          esac
+
+          keys=""
+          for key in $TEAM_KEYS; do
+            case "$key" in
+              *[!A-Za-z0-9]*)
+                echo "::error::team-keys holds '${key}'. A Linear team key is letters and digits only."
+                exit 1
+                ;;
+            esac
+            keys="${keys:+${keys}|}${key}"
+          done
+          if [ -z "$keys" ]; then
+            echo "::error::team-keys is empty."
+            exit 1
+          fi
+
+          for exempt in $EXEMPT_AUTHORS; do
+            if [ "$AUTHOR" = "$exempt" ]; then
+              echo "Opened by ${AUTHOR}, which needs no Linear issue."
+              exit 0
+            fi
+          done
+
+          id="(${keys})-[0-9]+"
+          after='([^[:alnum:]]|$)'
+          bare='(^|[^[:alnum:]])'"${id}${after}"
+          # Linear's magic words (https://linear.app/docs/github): closing,
+          # non-closing and relation words. The id may sit inside a Markdown
+          # link or an issue URL: "Fixes [ENG-1](...)", "Fixes https://linear.app/x/issue/ENG-1".
+          magic='close|closes|closed|closing|fix|fixes|fixed|fixing|resolve|resolves|resolved|resolving|complete|completes|completed|completing|implement|implements|implemented|implementing|linear[[:space:]]+issue|ref|refs|references|part[[:space:]]+of|contributes[[:space:]]+to|toward|towards|relates[[:space:]]+to|related[[:space:]]+to'
+          linked='(^|[^[:alpha:]])('"${magic}"')[[:space:]:]+\[?(https?://linear\.app/[^/[:space:]]+/issue/)?'"${id}${after}"
+
+          # first_match <ERE> <text>: print the first case-insensitive match
+          # without the edge characters around it, or fail when there is none.
+          first_match() {
+            local m
+            m=$(grep -ioE -- "$1" <<<"$2") || return 1
+            m=${m%%$'\n'*}
+            m=${m#[^[:alnum:]]}
+            m=${m%[^[:alnum:]]}
+            printf '%s' "$m"
+          }
+
+          if found=$(first_match "$bare" "$BRANCH"); then
+            where="branch name"
+          elif found=$(first_match "$bare" "$TITLE"); then
+            where="title"
+          elif found=$(first_match "$linked" "$BODY"); then
+            where="body"
+          else
+            echo "::error title=No Linear issue named::This pull request names no Linear issue where Linear links from, so the issue will not move to Done when it merges."
+            echo ""
+            echo "Name the issue in one of these places:"
+            echo "  Branch name  the id anywhere in it, e.g. yourname/eng-1234-short-description"
+            echo "               (Linear's 'Copy git branch name', Cmd/Ctrl+Shift+., makes one)"
+            echo "  Title        the id anywhere in it, e.g. ENG-1234: Fix the export button"
+            echo "  Body         a magic word and then the id, on one line, e.g. Fixes ENG-1234"
+            echo "               (also Closes, Resolves, Part of, Related to, Refs)"
+            echo ""
+            echo "A bare id in the body is not enough: Linear links from the body only after a magic word."
+            echo "Close and reopen the pull request, or push a commit. Editing the title or the body re-runs this check only when the workflow lists edited."
+            echo ""
+            echo "Team keys: ${keys//|/ }"
+            exit 1
+          fi
+          echo "Linear issue named in the ${where}: ${found}"
+
   merge-group:
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-24.04

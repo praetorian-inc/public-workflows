@@ -233,7 +233,8 @@ run_step "x" "y" ""
 for want in "Branch name" "yourname/eng-1234-short-description" "Copy git branch name" \
             "Title" "ENG-1234: Fix the export button" \
             "Body" "Fixes ENG-1234" "A bare id in the body is not enough" \
-            "Editing the title or the body runs this check again." "13T"; do
+            "Close and reopen the pull request, or push a commit." \
+            "re-runs this check only when the workflow lists edited." "13T"; do
   if printf '%s' "$OUT" | grep -qF -- "$want"; then
     ok "message names: $want"
   else
@@ -268,6 +269,61 @@ if [ "$RC" -ne 0 ] && printf '%s' "$OUT" | grep -q 'team-keys is empty'; then
 else
   bad "empty team-keys fails" "rc!=0 and the empty error" "rc=$RC, $OUT"
 fi
+
+section "Org gate contract"
+python3 - "$REPO_ROOT" "$WORKDIR/org-gate.tsv" <<'PY'
+import pathlib, sys, yaml
+root = pathlib.Path(sys.argv[1])
+out = pathlib.Path(sys.argv[2])
+
+def load(path):
+    wf = yaml.safe_load(path.read_text())
+    trigger = wf.get("on", wf.get(True)) or {}
+    return wf, trigger
+
+call, _ = load(root / ".github/workflows/linear-id-required.yml")
+gate, trigger = load(root / ".github/workflows/linear-id-org-gate.yml")
+readme = (root / "README.md").read_text()
+rows = []
+
+def check(name, cond, expected="", actual=""):
+    if cond:
+        rows.append("PASS\t%s" % name)
+    else:
+        rows.append("FAIL\t%s\t%s\t%s" % (name, expected, str(actual).replace("\n", " ")))
+
+check("org gate triggers pull_request and merge_group",
+      set(trigger) == {"pull_request", "merge_group"},
+      "pull_request merge_group", sorted(trigger))
+jobs = gate.get("jobs") or {}
+check("linear-issue runs only on pull_request",
+      (jobs.get("linear-issue") or {}).get("if") == "github.event_name == 'pull_request'",
+      "github.event_name == 'pull_request'", (jobs.get("linear-issue") or {}).get("if"))
+check("merge-group runs only on merge_group",
+      (jobs.get("merge-group") or {}).get("if") == "github.event_name == 'merge_group'",
+      "github.event_name == 'merge_group'", (jobs.get("merge-group") or {}).get("if"))
+gstep = next((s for s in (jobs.get("linear-issue") or {}).get("steps") or [] if s.get("id") == "check"), None)
+cstep = next((s for s in (call.get("jobs") or {}).get("check", {}).get("steps") or [] if s.get("id") == "check"), None)
+check("org gate run block matches the callable",
+      gstep is not None and cstep is not None and gstep.get("run") == cstep.get("run"),
+      "identical run blocks", "diverged" if gstep and cstep else "missing step")
+gate_text = (root / ".github/workflows/linear-id-org-gate.yml").read_text()
+check("org gate does not call an older callable pin",
+      "uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@" not in gate_text,
+      "no uses pin", "pinned")
+check("org gate does not print the false edit hint",
+      "Editing the title or the body runs this check again." not in gate_text,
+      "absent", "present")
+check("README names the version-bumper app and not an empty bypass list",
+      "3393916" in readme and "leave `bypass_actors` empty" not in readme,
+      "3393916 and no empty-bypass instruction", "missing")
+out.write_text("\n".join(rows) + "\n")
+PY
+
+while IFS=$'\t' read -r verdict name exp act; do
+  [ -n "$verdict" ] || continue
+  if [ "$verdict" = "PASS" ]; then ok "$name"; else bad "$name" "$exp" "$act"; fi
+done < "$WORKDIR/org-gate.tsv"
 
 printf '\n  passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
