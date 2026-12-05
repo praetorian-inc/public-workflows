@@ -712,17 +712,13 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 
 ### `linear-id-org-gate.yml` — org ruleset workflow
 
-Same gate, injected by an organization ruleset instead of a per-repo caller. A failing run blocks the merge. Do not add organization owners or the repository Admin role to `bypass_actors`.
+Calls `linear-id-required.yml` at a pinned SHA. It does not copy the check.
 
-One bypass actor is required. GitHub blocks direct pushes to a branch where a required workflow is enforced. `version-bump.yml` and `version-set.yml` push to the default branch as the `praetorian-ci-version-bumper` GitHub App (Integration ID `3393916`). Add that App with bypass mode `always`. A pull-request-only bypass does not let the push through. Repos that have not installed the App are unaffected.
+A same-repository pull request must name an issue. A pull request whose head repository is a different repository passes without one. That is `head.repo.full_name != github.repository`, the same comparison `preflight.yml` uses. `head.repo.fork` is the wrong flag: a repository that was itself forked reports `fork: true` on its own pull requests. On a private repository this exemption is an insider bypass, because only someone with access can open a fork pull request. It exists so external contributors on public repositories are not stuck.
 
-The file carries the same check script as `linear-id-required.yml`, including the `dependabot[bot]` exemption. It does not call an older pin of that callable: a ruleset workflow runs in the consumer repository, so a `uses:` pin would keep printing a stale failure hint until a later release. A ruleset workflow cannot listen for `edited`. On praetorian-inc/public-workflows#233, removing the issue id from the title and body started no new run, and the previous success stayed on the same commit. Closing and reopening started a run that read the edited title and failed. After adding the issue id, close and reopen the pull request, or push a commit. Re-running the failed job is not that event. On `merge_group` the gate passes. That event's commit message is the merge commit message, not the pull request body, and the queue ref is not the head branch, so the pull request check cannot be repeated there. No repository in this org uses a merge queue today.
+Do not add organization owners or the repository Admin role to `bypass_actors`. Add the `praetorian-ci-version-bumper` app (Integration ID `3393916`) with bypass mode `always`. A required workflow blocks direct pushes, and that app pushes version bumps to the default branch. A pull-request-only bypass does not let that push through.
 
-A pull request whose head repository is a fork passes without an issue id. Same-repository branches still need one. That covers external contributors on public repositories, including this one, without a maintainer adding an id.
-
-Because the file declares `on: pull_request`, it also runs as an ordinary workflow in `public-workflows` itself. A ruleset that targets this repository runs it a second time.
-
-Point the ruleset at this file (`repository_id` of `praetorian-inc/public-workflows`, path `.github/workflows/linear-id-org-gate.yml`), target `~DEFAULT_BRANCH` only, and pin the ruleset to the commit SHA, not `main`.
+A ruleset workflow does not run on `edited`. After adding the issue id, close and reopen the pull request, or push a commit. On `merge_group` the gate passes: that event has no pull request object. Point the ruleset at this file, target `~DEFAULT_BRANCH` only, and pin the ruleset to a commit SHA.
 
 ### `agents-md-drift.yml` — instruction-file drift detection (AGENTS.md / CLAUDE.md)
 

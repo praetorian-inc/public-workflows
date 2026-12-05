@@ -90,7 +90,6 @@ want = {
     "TITLE": "${{ github.event.pull_request.title }}",
     "BODY": "${{ github.event.pull_request.body }}",
     "AUTHOR": "${{ github.event.pull_request.user.login }}",
-    "IS_FORK": "${{ github.event.pull_request.head.repo.fork }}",
     "TEAM_KEYS": "${{ inputs.team-keys }}",
     "EXEMPT_AUTHORS": "${{ inputs.exempt-authors }}",
 }
@@ -134,7 +133,6 @@ run_step() {
       AUTHOR="${4:-octocat}" \
       TEAM_KEYS="${6-$DEFAULT_KEYS}" \
       EXEMPT_AUTHORS="${7-dependabot[bot]}" \
-      IS_FORK="${8-}" \
       bash -e "$WORKDIR/check.sh" 2>&1
   )"
   RC=$?
@@ -214,13 +212,6 @@ else
 fi
 expect_fail "empty exempt-authors exempts no one" "dependabot/x" "Bump vite" "" "dependabot[bot]" "pull_request" "$DEFAULT_KEYS" ""
 
-run_step "no-ticket" "Fix typo" "No issue here." "outsider" "pull_request" "$DEFAULT_KEYS" "" "true"
-if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q 'Head repository is a fork'; then
-  ok "a fork passes with no issue id"
-else
-  bad "a fork passes with no issue id" "rc=0 and the fork line" "rc=$RC, $OUT"
-fi
-
 # ── Failing pull requests ────────────────────────────────────────────────────
 section "No id, or a string that only looks like one, fails"
 expect_fail "nothing anywhere"                  "perf/remove-unused-asset-sort-indexes" "Remove unused indexes" "Speeds up writes."
@@ -242,8 +233,7 @@ run_step "x" "y" ""
 for want in "Branch name" "yourname/eng-1234-short-description" "Copy git branch name" \
             "Title" "ENG-1234: Fix the export button" \
             "Body" "Fixes ENG-1234" "A bare id in the body is not enough" \
-            "Close and reopen the pull request, or push a commit." \
-            "re-runs this check only when the workflow lists edited." "13T"; do
+            "Editing the title or the body runs this check again." "13T"; do
   if printf '%s' "$OUT" | grep -qF -- "$want"; then
     ok "message names: $want"
   else
@@ -279,73 +269,25 @@ else
   bad "empty team-keys fails" "rc!=0 and the empty error" "rc=$RC, $OUT"
 fi
 
-section "Org gate contract"
-python3 - "$REPO_ROOT" "$WORKDIR/org-gate.tsv" <<'PY' || { echo "ERROR: org gate contract check failed" >&2; exit 1; }
-import pathlib, sys, yaml
-root = pathlib.Path(sys.argv[1])
-out = pathlib.Path(sys.argv[2])
-
-def load(path):
-    wf = yaml.safe_load(path.read_text())
-    trigger = wf.get("on", wf.get(True)) or {}
-    return wf, trigger
-
-call, _ = load(root / ".github/workflows/linear-id-required.yml")
-gate, trigger = load(root / ".github/workflows/linear-id-org-gate.yml")
-readme = (root / "README.md").read_text()
-rows = []
-
-def check(name, cond, expected="", actual=""):
-    if cond:
-        rows.append("PASS\t%s" % name)
-    else:
-        rows.append("FAIL\t%s\t%s\t%s" % (name, expected, str(actual).replace("\n", " ")))
-
-check("org gate triggers pull_request and merge_group",
-      set(trigger) == {"pull_request", "merge_group"},
-      "pull_request merge_group", sorted(trigger))
-jobs = gate.get("jobs") or {}
-check("linear-issue runs only on pull_request",
-      (jobs.get("linear-issue") or {}).get("if") == "github.event_name == 'pull_request'",
-      "github.event_name == 'pull_request'", (jobs.get("linear-issue") or {}).get("if"))
-check("merge-group runs only on merge_group",
-      (jobs.get("merge-group") or {}).get("if") == "github.event_name == 'merge_group'",
-      "github.event_name == 'merge_group'", (jobs.get("merge-group") or {}).get("if"))
-gstep = next((s for s in (jobs.get("linear-issue") or {}).get("steps") or [] if s.get("id") == "check"), None)
-cstep = next((s for s in (call.get("jobs") or {}).get("check", {}).get("steps") or [] if s.get("id") == "check"), None)
-cinputs = ((load(root / ".github/workflows/linear-id-required.yml")[1].get("workflow_call") or {}).get("inputs") or {})
-check("org gate run block matches the callable",
-      gstep is not None and cstep is not None and gstep.get("run") == cstep.get("run"),
-      "identical run blocks", "diverged" if gstep and cstep else "missing step")
-genv = (gstep or {}).get("env") or {}
-check("org gate TEAM_KEYS matches the callable default",
-      genv.get("TEAM_KEYS") == (cinputs.get("team-keys") or {}).get("default"),
-      (cinputs.get("team-keys") or {}).get("default"), genv.get("TEAM_KEYS"))
-check("org gate EXEMPT_AUTHORS matches the callable default",
-      genv.get("EXEMPT_AUTHORS") == (cinputs.get("exempt-authors") or {}).get("default"),
-      (cinputs.get("exempt-authors") or {}).get("default"), genv.get("EXEMPT_AUTHORS"))
-cenv = (cstep or {}).get("env") or {}
-check("org gate IS_FORK uses the same expression as the callable",
-      genv.get("IS_FORK") == cenv.get("IS_FORK") == "${{ github.event.pull_request.head.repo.fork }}",
-      "${{ github.event.pull_request.head.repo.fork }}", genv.get("IS_FORK"))
-gate_text = (root / ".github/workflows/linear-id-org-gate.yml").read_text()
-check("org gate does not call an older callable pin",
-      "uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@" not in gate_text,
-      "no uses pin", "pinned")
-check("org gate does not print the false edit hint",
-      "Editing the title or the body runs this check again." not in gate_text,
-      "absent", "present")
-org_section = readme.split("### `linear-id-org-gate.yml`", 1)[-1].split("\n### ", 1)[0]
-check("org-gate README section names the version-bumper app and not an empty bypass list",
-      "3393916" in org_section and "leave `bypass_actors` empty" not in org_section,
-      "3393916 in the org-gate section", org_section[:180])
-out.write_text("\n".join(rows) + "\n")
+section "Org gate is a caller, not a second copy"
+python3 - "$REPO_ROOT/.github/workflows/linear-id-org-gate.yml" <<'PY' || { echo "ERROR: org gate contract check failed" >&2; exit 1; }
+import sys, yaml
+wf = yaml.safe_load(open(sys.argv[1]))
+trigger = wf.get("on", wf.get(True)) or {}
+jobs = wf["jobs"]
+text = open(sys.argv[1]).read()
+same = jobs["linear-issue"]["if"]
+other = jobs["other-repository"]["if"]
+uses = jobs["linear-issue"]["uses"]
+assert set(trigger) == {"pull_request", "merge_group"}, trigger
+assert "head.repo.full_name == github.repository" in same, same
+assert "head.repo.full_name != github.repository" in other, other
+assert "head.repo.fork" not in text
+assert uses.startswith("praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@")
+assert "first_match" not in text
+print("org gate contract ok")
 PY
-
-while IFS=$'\t' read -r verdict name exp act; do
-  [ -n "$verdict" ] || continue
-  if [ "$verdict" = "PASS" ]; then ok "$name"; else bad "$name" "$exp" "$act"; fi
-done < "$WORKDIR/org-gate.tsv"
+ok "org gate calls the callable and compares repositories"
 
 printf '\n  passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
