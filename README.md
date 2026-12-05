@@ -710,6 +710,14 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 
 **Notes:** the check reads only the event payload. It checks out no code and calls no API, so it is safe on fork pull requests. Run from any trigger other than `pull_request` or `pull_request_target`, it fails with an error saying so. A string that happens to match a real key, such as `prod-2` in a branch name, passes. So does one that names the issue in its branch name or title and also says `Skip ENG-1234` or `Ignore ENG-1234` in the body, which tells Linear not to link it: the author chose that.
 
+### `linear-id-org-gate.yml` — org ruleset workflow
+
+Calls `linear-id-required.yml`. A same-repository pull request must name an issue. A pull request from any other repository does not. On a private repository that is an insider bypass: only someone with access can open a fork pull request.
+
+Do not add admins to `bypass_actors`. Add the `praetorian-ci-version-bumper` app (Integration ID `3393916`) with bypass mode `always`. A required workflow blocks direct pushes, and that app pushes version bumps to the default branch.
+
+This workflow does not run on `edited`. After adding the issue id, close and reopen the pull request, or push a commit. Target `~DEFAULT_BRANCH` only, and pin the ruleset to a commit SHA.
+
 ### `agents-md-drift.yml` — instruction-file drift detection (AGENTS.md / CLAUDE.md)
 
 Detects when a PR's code changes may have made instruction-file documentation stale. Instruction files are `AGENTS.md` and `CLAUDE.md`: converted repos are AGENTS.md-canonical and leave a one-line `@AGENTS.md` import pointer behind in `CLAUDE.md`, while unconverted repos keep their content in `CLAUDE.md`. A pointer stub with a sibling `AGENTS.md` is resolved to that sibling, so the semantic check reads the file that actually carries the content; a stub with no sibling (a broken conversion) is conservatively kept. **Two-phase design:** a zero-cost shell pre-filter determines which instruction files are relevant to the PR's code changes, then Claude (Haiku) runs a read-only semantic check only when needed. The pre-filter skips the LLM job entirely when no instruction file exists, the PR is docs/config-only, changed files have no instruction-file ancestor in the directory tree, or the author is a bot. When a PR changes code and also edits an applicable instruction file, semantic analysis still runs to evaluate whether that edit adequately reflects the code change. Same-repo-only (fork PRs blocked); draft PRs skipped.

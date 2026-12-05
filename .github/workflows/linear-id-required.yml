@@ -165,7 +165,7 @@ jobs:
             echo "               (also Closes, Resolves, Part of, Related to, Refs)"
             echo ""
             echo "A bare id in the body is not enough: Linear links from the body only after a magic word."
-            echo "Editing the title or the body runs this check again."
+            echo "Close and reopen the pull request, or push a commit. Editing the title or body re-runs this check only when the workflow lists edited."
             echo ""
             echo "Team keys: ${keys//|/ }"
             exit 1

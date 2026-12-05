@@ -1,0 +1,16 @@
+name: Linear issue id required
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  linear-issue:
+    # A conditional skip reports success. Skipping the workflow would leave the check pending.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@983ab3bd90349317389bb5ecae798c361904a9fc
+    permissions:
+      contents: read
