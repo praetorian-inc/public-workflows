@@ -271,7 +271,7 @@ else
 fi
 
 section "Org gate contract"
-python3 - "$REPO_ROOT" "$WORKDIR/org-gate.tsv" <<'PY'
+python3 - "$REPO_ROOT" "$WORKDIR/org-gate.tsv" <<'PY' || { echo "ERROR: org gate contract check failed" >&2; exit 1; }
 import pathlib, sys, yaml
 root = pathlib.Path(sys.argv[1])
 out = pathlib.Path(sys.argv[2])
@@ -304,9 +304,17 @@ check("merge-group runs only on merge_group",
       "github.event_name == 'merge_group'", (jobs.get("merge-group") or {}).get("if"))
 gstep = next((s for s in (jobs.get("linear-issue") or {}).get("steps") or [] if s.get("id") == "check"), None)
 cstep = next((s for s in (call.get("jobs") or {}).get("check", {}).get("steps") or [] if s.get("id") == "check"), None)
+cinputs = ((load(root / ".github/workflows/linear-id-required.yml")[1].get("workflow_call") or {}).get("inputs") or {})
 check("org gate run block matches the callable",
       gstep is not None and cstep is not None and gstep.get("run") == cstep.get("run"),
       "identical run blocks", "diverged" if gstep and cstep else "missing step")
+genv = (gstep or {}).get("env") or {}
+check("org gate TEAM_KEYS matches the callable default",
+      genv.get("TEAM_KEYS") == (cinputs.get("team-keys") or {}).get("default"),
+      (cinputs.get("team-keys") or {}).get("default"), genv.get("TEAM_KEYS"))
+check("org gate EXEMPT_AUTHORS matches the callable default",
+      genv.get("EXEMPT_AUTHORS") == (cinputs.get("exempt-authors") or {}).get("default"),
+      (cinputs.get("exempt-authors") or {}).get("default"), genv.get("EXEMPT_AUTHORS"))
 gate_text = (root / ".github/workflows/linear-id-org-gate.yml").read_text()
 check("org gate does not call an older callable pin",
       "uses: praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@" not in gate_text,
@@ -314,9 +322,10 @@ check("org gate does not call an older callable pin",
 check("org gate does not print the false edit hint",
       "Editing the title or the body runs this check again." not in gate_text,
       "absent", "present")
-check("README names the version-bumper app and not an empty bypass list",
-      "3393916" in readme and "leave `bypass_actors` empty" not in readme,
-      "3393916 and no empty-bypass instruction", "missing")
+org_section = readme.split("### `linear-id-org-gate.yml`", 1)[-1].split("\n### ", 1)[0]
+check("org-gate README section names the version-bumper app and not an empty bypass list",
+      "3393916" in org_section and "leave `bypass_actors` empty" not in org_section,
+      "3393916 in the org-gate section", org_section[:180])
 out.write_text("\n".join(rows) + "\n")
 PY
 
