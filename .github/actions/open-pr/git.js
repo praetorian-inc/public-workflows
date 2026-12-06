@@ -252,7 +252,10 @@ function shouldPushUpdate({ cwd, env, cfg, netOpts, remoteOid, openPr, commitOid
   if (cfg.addPaths.length > 0) {
     const tipDiff = gitExec(['diff-tree', '--quiet', '-r', remoteOid, commitOid, '--', ...cfg.addPaths], { cwd, env, allowExitCodes: [0, 1] }).status;
     const baseDiff = gitExec(['diff-tree', '--quiet', '-r', remoteParent, baseHeadOid, '--', ...cfg.addPaths], { cwd, env, allowExitCodes: [0, 1] }).status;
-    return tipDiff !== 0 || baseDiff !== 0;
+    if (tipDiff !== 0 || baseDiff !== 0) return true;
+    const remotePaths = gitExec(['diff-tree', '--no-commit-id', '--no-renames', '--name-only', '-r', '-z', remoteParent, remoteOid], { cwd, env }).stdout;
+    const newPaths = gitExec(['diff-tree', '--no-commit-id', '--no-renames', '--name-only', '-r', '-z', baseHeadOid, commitOid], { cwd, env }).stdout;
+    return remotePaths !== newPaths;
   }
   const remoteTree = gitExec(['rev-parse', `${remoteOid}^{tree}`], { cwd, env }).stdout.trim();
   const remoteParentTree = gitExec(['rev-parse', `${remoteParent}^{tree}`], { cwd, env }).stdout.trim();

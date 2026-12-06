@@ -81,15 +81,24 @@ function makeMockCore() {
   };
 }
 
-function makeMockGithub({ pulls = [], createdNumber = 101, failOn = {} } = {}) {
+function makeMockGithub({ pulls = [], createdNumber = 101, failOn = {}, compareResult = { status: 'behind', ahead_by: 0 } } = {}) {
   const calls = [];
   const handle = (name, params) => {
     calls.push([name, params]);
-    if (failOn[name]) throw new Error(`simulated ${name} failure`);
+    if (failOn[name]) {
+      const err = typeof failOn[name] === 'object' ? failOn[name] : new Error(`simulated ${name} failure`);
+      throw err;
+    }
   };
   return {
     calls,
     rest: {
+      repos: {
+        async compareCommitsWithBasehead(params) {
+          handle('repos.compareCommitsWithBasehead', params);
+          return { data: compareResult };
+        },
+      },
       pulls: {
         async list(params) {
           handle('pulls.list', params);
@@ -556,6 +565,29 @@ test('idempotent update skips push on unrelated main move, rebases on in-scope m
   assert.notEqual(nestedOid, rebasedOid);
   assert.equal(core3.outputs['pull-request-operation'], 'updated');
   assert.equal(git(fx.origin, ['show', `${nestedOid}:docs/sub/nested.txt`]), 'nested-v1');
+
+  // Narrowed add-paths: if open PR branch previously modified an out-of-scope file, push MUST run to drop it.
+  fs.writeFileSync(path.join(shallow, 'outside/tracked.txt'), 'leaked-out-of-scope\n');
+  await runLocal({
+    github: makeMockGithub({ pulls: [makePr({ number: 55, headSha: nestedOid, title: 'chore: sync v2', labels: ['automated', 'new-lbl'] })] }),
+    core: makeMockCore(),
+    env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs\noutside/tracked.txt', OPEN_PR_TITLE: 'chore: sync v2', OPEN_PR_LABELS: 'automated\nnew-lbl' }),
+    cwd: shallow,
+  });
+  const widenedOid = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.match(git(fx.origin, ['diff-tree', '--no-commit-id', '--name-only', '-r', `${widenedOid}^`, widenedOid]), /outside\/tracked\.txt/);
+
+  const coreNarrow = makeMockCore();
+  await runLocal({
+    github: makeMockGithub({ pulls: [makePr({ number: 55, headSha: widenedOid, title: 'chore: sync v2', labels: ['automated', 'new-lbl'] })] }),
+    core: coreNarrow,
+    env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs', OPEN_PR_TITLE: 'chore: sync v2', OPEN_PR_LABELS: 'automated\nnew-lbl' }),
+    cwd: shallow,
+  });
+  const narrowedOid = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.notEqual(narrowedOid, widenedOid);
+  assert.equal(coreNarrow.outputs['pull-request-operation'], 'updated');
+  assert.doesNotMatch(git(fx.origin, ['diff-tree', '--no-commit-id', '--name-only', '-r', `${narrowedOid}^`, narrowedOid]), /outside\/tracked\.txt/);
 });
 
 test('delete-branch guards on HEAD == origin/base, binds lease to head.sha, deletes remote ref first, and preserves local branch', async (t) => {
@@ -761,7 +793,7 @@ test('Octokit API failures propagate cleanly without silently succeeding', async
   );
 });
 
-test('production HTTPS origin runs resolveRepoTarget -> buildNetOpts -> authenticated ls-remote/push end-to-end', async (t) => {
+test('production HTTPS origin runs resolveRepoTarget -> buildNetOpts -> authenticated ls-remote/fetch/push/delete end-to-end', async (t) => {
   const fx = makeFixture({ attached: true });
   t.after(fx.cleanup);
   const httpsOrigin = 'https://github.com/custom-org/custom-repo.git';
@@ -797,34 +829,56 @@ test('production HTTPS origin runs resolveRepoTarget -> buildNetOpts -> authenti
     'process.exit(r.status ?? 1);',
   ].join('\n'), { mode: 0o755 });
 
-  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'https-e2e\n');
-  fs.writeFileSync(path.join(fx.work, 'docs/body.md'), 'workspace body\n');
-  const github = makeMockGithub({ createdNumber: 91 });
-  const core = makeMockCore();
-  await openPr({
-    github,
-    context: DEFAULT_CTX,
-    core,
-    env: baseInputs({
-      PATH: `${shimDir}:${BASE_ENV.PATH}`,
-      OPEN_PR_ADD_PATHS: 'docs/edit.txt',
-      OPEN_PR_BODY: '',
-      OPEN_PR_BODY_FILE: 'docs/body.md',
-    }),
-    cwd: fx.work,
+  const httpsEnv = (extra = {}) => baseInputs({
+    PATH: `${shimDir}:${BASE_ENV.PATH}`,
+    OPEN_PR_ADD_PATHS: 'docs/edit.txt',
+    OPEN_PR_BODY: '',
+    OPEN_PR_BODY_FILE: 'docs/body.md',
+    ...extra,
   });
 
-  assert.equal(core.outputs['pull-request-operation'], 'created');
-  assert.equal(github.calls[0][1].owner, 'custom-org');
-  assert.equal(github.calls[0][1].repo, 'custom-repo');
-  assert.equal(github.calls[1][1].owner, 'custom-org');
-  assert.equal(github.calls[1][1].repo, 'custom-repo');
-  assert.equal(github.calls[1][1].body, 'workspace body\n');
-  assert.equal(git(fx.origin, ['show', 'refs/heads/auto/sync:docs/edit.txt']), 'https-e2e');
+  // 1) Create PR on HTTPS path (ls-remote base, ls-remote branch, push).
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'https-e2e-v1\n');
+  fs.writeFileSync(path.join(fx.work, 'docs/body.md'), 'workspace body\n');
+  const ghCreate = makeMockGithub({ createdNumber: 91 });
+  const coreCreate = makeMockCore();
+  await openPr({ github: ghCreate, context: DEFAULT_CTX, core: coreCreate, env: httpsEnv(), cwd: fx.work });
+  assert.equal(coreCreate.outputs['pull-request-operation'], 'created');
+  assert.equal(ghCreate.calls[0][1].owner, 'custom-org');
+  assert.equal(ghCreate.calls[0][1].repo, 'custom-repo');
+  assert.equal(ghCreate.calls[1][1].owner, 'custom-org');
+  assert.equal(ghCreate.calls[1][1].repo, 'custom-repo');
+  assert.equal(ghCreate.calls[1][1].body, 'workspace body\n');
+  const oid1 = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.equal(git(fx.origin, ['show', `${oid1}:docs/edit.txt`]), 'https-e2e-v1');
+
+  // 2) Update open PR on HTTPS path (exercises authenticated fetch + push).
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'https-e2e-v2\n');
+  const pr91 = makePr({ number: 91, owner: 'custom-org', repo: 'custom-repo', headSha: oid1, body: 'workspace body\n' });
+  const coreUpdate = makeMockCore();
+  await openPr({ github: makeMockGithub({ pulls: [pr91] }), context: DEFAULT_CTX, core: coreUpdate, env: httpsEnv(), cwd: fx.work });
+  assert.equal(coreUpdate.outputs['pull-request-operation'], 'updated');
+  const oid2 = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.notEqual(oid2, oid1);
+  assert.equal(git(fx.origin, ['show', `${oid2}:docs/edit.txt`]), 'https-e2e-v2');
+
+  // 3) Clean-tree delete-branch on HTTPS path (exercises authenticated ls-remote + delete push).
+  git(fx.work, ['checkout', '--', 'docs/edit.txt']);
+  const pr91v2 = makePr({ number: 91, owner: 'custom-org', repo: 'custom-repo', headSha: oid2, body: 'workspace body\n' });
+  const coreClose = makeMockCore();
+  await openPr({
+    github: makeMockGithub({ pulls: [pr91v2] }),
+    context: DEFAULT_CTX,
+    core: coreClose,
+    env: httpsEnv({ OPEN_PR_DELETE_BRANCH: 'true' }),
+    cwd: fx.work,
+  });
+  assert.equal(coreClose.outputs['pull-request-operation'], 'closed');
+  assert.throws(() => git(fx.origin, ['rev-parse', '--verify', 'refs/heads/auto/sync']));
 
   const expectedBasic = Buffer.from('x-access-token:ghs_test_secret_token_12345', 'utf8').toString('base64');
   const records = fs.readFileSync(captureLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(records.map((r) => r.sub), ['ls-remote', 'push']);
+  assert.deepEqual(records.map((r) => r.sub), ['ls-remote', 'ls-remote', 'push', 'ls-remote', 'ls-remote', 'fetch', 'push', 'ls-remote', 'ls-remote', 'push']);
   for (const rec of records) {
     const entries = rec.cfg;
     assert.ok(entries.some(([k, v]) => k === 'protocol.allow' && v === 'never'));
@@ -832,6 +886,55 @@ test('production HTTPS origin runs resolveRepoTarget -> buildNetOpts -> authenti
     assert.ok(entries.some(([k, v]) => k === `http.${httpsOrigin}.extraheader` && v === `AUTHORIZATION: basic ${expectedBasic}`));
     assert.ok(entries.some(([k, v]) => k === 'credential.https://github.com.helper' && v === ''));
   }
+});
+
+test('HEAD ancestry guard accepts behind origin/base and rejects detached feature/diverged/unpushed commits', async (t) => {
+  const fx = makeFixture({ attached: false });
+  t.after(fx.cleanup);
+  const olderHead = git(fx.work, ['rev-parse', 'HEAD']);
+
+  // Advance origin/main so fx.work's detached HEAD is strictly BEHIND origin/main.
+  fs.writeFileSync(path.join(fx.seed, 'outside/tracked.txt'), 'concurrent-merge\n');
+  git(fx.seed, ['add', 'outside/tracked.txt']);
+  git(fx.seed, ['commit', '-m', 'c3 concurrent']);
+  git(fx.seed, ['push', 'origin', 'HEAD:refs/heads/main']);
+  const newerMain = git(fx.origin, ['rev-parse', 'refs/heads/main']);
+
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'from-older-head\n');
+
+  // 1) Behind origin/main (status=behind, ahead_by=0) -> ALLOWED, commit parented on olderHead.
+  const ghBehind = makeMockGithub({ createdNumber: 95, compareResult: { status: 'behind', ahead_by: 0 } });
+  const coreBehind = makeMockCore();
+  await runLocal({ github: ghBehind, core: coreBehind, env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs' }), cwd: fx.work });
+  assert.equal(coreBehind.outputs['pull-request-operation'], 'created');
+  assert.equal(ghBehind.calls[0][0], 'repos.compareCommitsWithBasehead');
+  assert.equal(ghBehind.calls[0][1].basehead, `${newerMain}...${olderHead}`);
+  const pushedOid = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.equal(git(fx.origin, ['rev-parse', `${pushedOid}^`]), olderHead);
+
+  // 2) Ahead/diverged detached feature commit -> FAILS CLOSED before pushing.
+  for (const bad of [{ status: 'ahead', ahead_by: 1 }, { status: 'diverged', ahead_by: 2 }]) {
+    const ghBad = makeMockGithub({ compareResult: bad });
+    await assert.rejects(
+      () => runLocal({ github: ghBad, core: makeMockCore(), env: baseInputs({ OPEN_PR_BRANCH: 'auto/bad', OPEN_PR_ADD_PATHS: 'docs' }), cwd: fx.work }),
+      /not an ancestor of origin\/main/,
+    );
+    assert.deepEqual(ghBad.calls.map(([c]) => c), ['repos.compareCommitsWithBasehead']);
+    assert.throws(() => git(fx.origin, ['rev-parse', '--verify', 'refs/heads/auto/bad']));
+  }
+
+  // 3) Unpushed local commit (404 from compareCommitsWithBasehead) -> FAILS CLOSED.
+  const err404 = Object.assign(new Error('Not Found'), { status: 404 });
+  await assert.rejects(
+    () => runLocal({
+      github: makeMockGithub({ failOn: { 'repos.compareCommitsWithBasehead': err404 } }),
+      core: makeMockCore(),
+      env: baseInputs({ OPEN_PR_BRANCH: 'auto/unpushed', OPEN_PR_ADD_PATHS: 'docs' }),
+      cwd: fx.work,
+    }),
+    /not an ancestor of origin\/main \([0-9a-f]+\) \(commit not found on origin\)/,
+  );
+  assert.throws(() => git(fx.origin, ['rev-parse', '--verify', 'refs/heads/auto/unpushed']));
 });
 
 test('default env === process.env scrubs all SECRET_ENV_KEYS from process.env', async (t) => {

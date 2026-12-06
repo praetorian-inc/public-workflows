@@ -16,10 +16,11 @@ inputs:
     description: >-
       Dedicated automation head branch name for the pull request (must differ
       from base). This branch is action-owned and force-updated via
-      --force-with-lease to a single commit on base, including when it already
-      exists without an open PR (e.g., after a merged/closed PR or a retried
-      pulls.create failure). Do not pass a shared/long-lived branch such as
-      release or develop; use branch-suffix: "timestamp" for unique branches.
+      --force-with-lease to a single commit parented on HEAD (verified to be an
+      ancestor of origin/<base>), including when it already exists without an
+      open PR (e.g., after a merged/closed PR or a retried pulls.create
+      failure). Do not pass a shared/long-lived branch such as release or
+      develop; use branch-suffix: "timestamp" for unique branches.
     required: true
   branch-suffix:
     description: >-

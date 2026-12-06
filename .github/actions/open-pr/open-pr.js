@@ -275,6 +275,27 @@ function buildNetOpts(cwd, env, token, target) {
   };
 }
 
+async function assertHeadAncestorOfBase({ github, owner, repo, cfg, baseHeadOid, netOpts }) {
+  const baseRemoteOid = resolveRemoteHeadOid(cfg.base, netOpts);
+  if (!baseRemoteOid) fail(`base branch refs/heads/${cfg.base} not found on origin`);
+  if (baseHeadOid.toLowerCase() === baseRemoteOid) return;
+  let data;
+  try {
+    ({ data } = await github.rest.repos.compareCommitsWithBasehead({
+      owner, repo, basehead: `${baseRemoteOid}...${baseHeadOid}`, per_page: 1,
+    }));
+  } catch (err) {
+    if (err && err.status === 404) {
+      fail(`HEAD (${baseHeadOid}) is not an ancestor of origin/${cfg.base} (${baseRemoteOid}) (commit not found on origin)`);
+    }
+    throw err;
+  }
+  const ok = (data?.status === 'identical' || data?.status === 'behind') && data?.ahead_by === 0;
+  if (!ok) {
+    fail(`HEAD (${baseHeadOid}) is not an ancestor of origin/${cfg.base} (${baseRemoteOid})`);
+  }
+}
+
 function createCommitAndPush({ cwd, env, cfg, netOpts, tmpIndex, baseHeadOid, openPrObj }) {
   const treeOid = gitExec(['write-tree'], { cwd, env, indexFile: tmpIndex }).stdout.trim();
   const commitMsg = cfg.commitMessage.endsWith('\n') ? cfg.commitMessage : `${cfg.commitMessage}\n`;
@@ -325,6 +346,7 @@ async function openPr({
       await handleCleanTree({ github, core, owner, repo, cfg, baseHeadOid, netOpts });
       return;
     }
+    await assertHeadAncestorOfBase({ github, owner, repo, cfg, baseHeadOid, netOpts });
     const openPrObj = await findOpenPr(github, owner, repo, cfg.base, cfg.branch);
     const pushed = createCommitAndPush({ cwd, env, cfg, netOpts, tmpIndex, baseHeadOid, openPrObj });
     await syncPullRequest({ github, core, owner, repo, cfg, openPr: openPrObj, pushed });

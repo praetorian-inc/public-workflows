@@ -1264,9 +1264,9 @@ First-party composite action that stages working-tree changes into an isolated t
 
 - Requires `git` on `PATH` and standard GitHub-hosted runners (`actions/github-script@v7` provides Node 20, `@octokit/rest`, and `@actions/core`).
 - Supports `https://github.com/<owner>/<repo>[.git]` remotes only (`GITHUB_SERVER_URL=https://github.com`, `GITHUB_API_URL=https://api.github.com`); non-`github.com` hosts, `ssh://`/SCP/`file://` remotes, embedded passwords, multi-URL `pushurl`, and `insteadOf`/`pushInsteadOf` rewrites fail closed, and Git transport is locked to `protocol.allow=never` + `protocol.https.allow=always`.
-- Only touches the remote head branch (`origin`). Never mutates local `HEAD`, local branch refs, or `.git/index`, and neutralizes `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`, URL-scoped `credential.*.helper`, and stale `http.*.extraheader`/`sslVerify`/`proxy` config on every `git` invocation.
-- `branch` is **action-owned**: the action force-updates `refs/heads/<branch>` via `--force-with-lease` to a single commit on `HEAD`, including when the remote branch already exists with no open PR (such as after a merged/closed PR with auto-delete disabled or a retry after a failed `pulls.create`). Always pass a dedicated automation branch (never a shared or long-lived branch like `release` or `develop`), or use `branch-suffix: "timestamp"`, and rely on GitHub branch protection / rulesets for protected branches.
-- If the checkout is attached to a local branch other than `base`, the action fails closed (detached `HEAD` and checkouts on `base` are accepted).
+- Only touches the remote head branch (`origin`). Never mutates local `HEAD`, local branch refs, or `.git/index`, and overrides `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`, URL-scoped `credential.*.helper`, and stale `http.*.extraheader`/`sslVerify`/`proxy` config on every `git` invocation as operational hygiene and defense-in-depth (not a sandbox against a compromised checkout — see trust boundary below).
+- `branch` is **action-owned**: the action force-updates `refs/heads/<branch>` via `--force-with-lease` to a single commit parented on `HEAD` (verified to be an ancestor of `origin/<base>`), including when the remote branch already exists with no open PR (such as after a merged/closed PR with auto-delete disabled or a retry after a failed `pulls.create`). Always pass a dedicated automation branch (never a shared or long-lived branch like `release` or `develop`), or use `branch-suffix: "timestamp"`, and rely on GitHub branch protection / rulesets for protected branches.
+- If the checkout is attached to a local branch other than `base`, or if `HEAD` (attached or detached) is not an ancestor of `origin/<base>`, the action fails closed before pushing.
 
 **Minimal caller** (pair with `persist-credentials: false`):
 
@@ -1301,7 +1301,7 @@ jobs:
           delete-branch: "true"
 ```
 
-**Security posture — two-job privilege split:** When a workflow runs untrusted generators or third-party package installs (`pipx`, `npm`, `go run`), run the generator in a `contents: read` job that uploads only the generated files as an artifact, then validate the downloaded artifact and invoke `.github/actions/open-pr` in a separate `contents: write` / `pull-requests: write` job so untrusted code never executes inside a write-privileged runner.
+**Security posture — trusted checkout boundary & two-job privilege split:** `.git/` (including `.git/config`) and `.gitattributes` must come from a trusted checkout with no untrusted code executed in the same job — Git supports additional repository-local execution and transport keys (`filter.<driver>.clean`/`.process`, `http.sslCAInfo`, `http.curloptResolve`) that a composite action cannot sandbox inside a compromised runner. When a workflow runs untrusted generators or third-party package installs (`pipx`, `npm`, `go run`), run the generator in a `contents: read` job that uploads only the generated files as an artifact, then check out a fresh trusted copy of the repository, validate the downloaded artifact, and invoke `.github/actions/open-pr` in a separate `contents: write` / `pull-requests: write` job so untrusted code never executes inside a write-privileged runner.
 
 **Inputs:**
 
