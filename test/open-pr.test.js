@@ -1,0 +1,726 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const openPr = require('../.github/actions/open-pr/open-pr.js');
+const { parseGitHubOriginUrl, buildGitEnv, collectNetworkOverrides } = openPr._internals;
+
+const BASE_ENV = {
+  PATH: process.env.PATH,
+  HOME: os.tmpdir(),
+  TMPDIR: os.tmpdir(),
+};
+
+function git(cwd, args, extraEnv = {}) {
+  return execFileSync('git', args, {
+    cwd,
+    env: {
+      ...BASE_ENV,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+      ...extraEnv,
+    },
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function makeFixture({ attached = true, depth = null } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'open-pr-test-'));
+  const origin = path.join(root, 'origin.git');
+  const seed = path.join(root, 'seed');
+  const work = path.join(root, 'work');
+  fs.mkdirSync(origin);
+  git(origin, ['init', '--bare', '--initial-branch=main']);
+  git(root, ['clone', `file://${origin}`, seed]);
+  fs.mkdirSync(path.join(seed, 'docs'));
+  fs.mkdirSync(path.join(seed, 'outside'));
+  fs.writeFileSync(path.join(seed, 'docs/edit.txt'), 'v1\n');
+  fs.writeFileSync(path.join(seed, 'docs/remove.txt'), 'bye\n');
+  fs.writeFileSync(path.join(seed, 'outside/tracked.txt'), 'keep\n');
+  fs.writeFileSync(path.join(seed, '.gitignore'), 'ignored/\n');
+  git(seed, ['add', '-A']);
+  git(seed, ['commit', '-m', 'c1']);
+  fs.writeFileSync(path.join(seed, 'outside/tracked.txt'), 'keep2\n');
+  git(seed, ['add', '-A']);
+  git(seed, ['commit', '-m', 'c2']);
+  git(seed, ['push', 'origin', 'HEAD:refs/heads/main']);
+
+  const cloneArgs = ['clone', '--branch', 'main'];
+  if (depth) cloneArgs.push(`--depth=${depth}`);
+  cloneArgs.push(`file://${origin}`, work);
+  git(root, cloneArgs);
+  if (!attached) git(work, ['checkout', '--detach', 'HEAD']);
+
+  return {
+    root, origin, seed, work,
+    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function makeMockCore() {
+  const outputs = {};
+  const warnings = [];
+  const secrets = [];
+  return {
+    outputs,
+    warnings,
+    secrets,
+    setOutput(k, v) { outputs[k] = v; },
+    warning(msg) { warnings.push(msg); },
+    setSecret(s) { secrets.push(s); },
+  };
+}
+
+function makeMockGithub({ pulls = [], createdNumber = 101, failOn = {} } = {}) {
+  const calls = [];
+  const handle = (name, params) => {
+    calls.push([name, params]);
+    if (failOn[name]) throw new Error(`simulated ${name} failure`);
+  };
+  return {
+    calls,
+    rest: {
+      pulls: {
+        async list(params) {
+          handle('pulls.list', params);
+          return { data: pulls };
+        },
+        async create(params) {
+          handle('pulls.create', params);
+          return {
+            data: {
+              number: createdNumber,
+              html_url: `https://github.com/${params.owner}/${params.repo}/pull/${createdNumber}`,
+            },
+          };
+        },
+        async update(params) {
+          handle('pulls.update', params);
+          return { data: { number: params.pull_number } };
+        },
+      },
+      issues: {
+        async addLabels(params) {
+          handle('issues.addLabels', params);
+          return { data: [] };
+        },
+        async createComment(params) {
+          handle('issues.createComment', params);
+          return { data: { id: 1 } };
+        },
+      },
+    },
+  };
+}
+
+function makePr({
+  number = 42,
+  owner = 'example',
+  repo = 'repo',
+  base = 'main',
+  branch = 'auto/sync',
+  headSha = 'a'.repeat(40),
+  headOwner = owner,
+  headRepo = repo,
+  state = 'open',
+  title = 'chore: sync',
+  body = 'Automated PR body',
+  labels = [],
+} = {}) {
+  return {
+    number,
+    state,
+    html_url: `https://github.com/${owner}/${repo}/pull/${number}`,
+    title,
+    body,
+    head: { ref: branch, sha: headSha, repo: headOwner ? { full_name: `${headOwner}/${headRepo}` } : null },
+    base: { ref: base, repo: { full_name: `${owner}/${repo}` } },
+    labels: labels.map((name) => ({ name })),
+  };
+}
+
+function baseInputs(overrides = {}) {
+  return {
+    ...BASE_ENV,
+    OPEN_PR_TOKEN: 'ghs_test_secret_token_12345',
+    OPEN_PR_BRANCH: 'auto/sync',
+    OPEN_PR_BASE: 'main',
+    OPEN_PR_COMMIT_MESSAGE: 'chore: automated update',
+    OPEN_PR_TITLE: 'chore: sync',
+    OPEN_PR_BODY: 'Automated PR body',
+    ...overrides,
+  };
+}
+
+const DEFAULT_CTX = { repo: { owner: 'example', repo: 'repo' } };
+const runLocal = (opts) => openPr({ context: DEFAULT_CTX, allowLocalRemote: true, ...opts });
+
+test('action.yml has zero template expressions in script and pins actions/github-script by SHA', () => {
+  const yml = fs.readFileSync(path.join(__dirname, '../.github/actions/open-pr/action.yml'), 'utf8');
+  assert.match(yml, /uses:\s+actions\/github-script@[0-9a-f]{40}\b/);
+  const scriptSection = yml.split(/\n\s*script:\s*\|\n/)[1].split(/\n\s*env:\n/)[0];
+  assert.doesNotMatch(scriptSection, /\$\{\{/);
+});
+
+test('fail-closed input validation rejects invalid inputs with zero git or API mutations', async (t) => {
+  const fx = makeFixture();
+  t.after(fx.cleanup);
+  const headBefore = git(fx.work, ['rev-parse', 'HEAD']);
+  const symlinkPath = path.join(fx.root, 'body-link.md');
+  fs.writeFileSync(path.join(fx.root, 'real-body.md'), 'hello\n');
+  fs.symlinkSync(path.join(fx.root, 'real-body.md'), symlinkPath);
+
+  const badCases = [
+    ['empty token', { OPEN_PR_TOKEN: '' }],
+    ['multiline token', { OPEN_PR_TOKEN: 'tok1\ntok2' }],
+    ['empty branch', { OPEN_PR_BRANCH: '' }],
+    ['branch equals base', { OPEN_PR_BRANCH: 'main', OPEN_PR_BASE: 'main' }],
+    ['dash-leading branch', { OPEN_PR_BRANCH: '--force' }],
+    ['refs/ branch', { OPEN_PR_BRANCH: 'refs/heads/foo' }],
+    ['invalid git ref', { OPEN_PR_BRANCH: 'bad..branch' }],
+    ['backslash ref', { OPEN_PR_BRANCH: 'auto/a\\tb' }],
+    ['invalid suffix', { OPEN_PR_BRANCH_SUFFIX: 'random' }],
+    ['invalid draft bool', { OPEN_PR_DRAFT: 'yes' }],
+    ['invalid delete-branch bool', { OPEN_PR_DELETE_BRANCH: '1' }],
+    ['empty commit-message', { OPEN_PR_COMMIT_MESSAGE: '   \n ' }],
+    ['multiline title', { OPEN_PR_TITLE: 'line1\nline2' }],
+    ['body and body-file both set', { OPEN_PR_BODY: 'a', OPEN_PR_BODY_FILE: path.join(fx.root, 'real-body.md') }],
+    ['body-file dash', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: '-' }],
+    ['body-file symlink', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: symlinkPath }],
+    ['body-file missing', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: path.join(fx.root, 'nope.md') }],
+    ['whitespace-only add-paths', { OPEN_PR_ADD_PATHS: '   \n\t ' }],
+    ['dash add-paths', { OPEN_PR_ADD_PATHS: '-flag' }],
+    ['absolute add-paths', { OPEN_PR_ADD_PATHS: '/etc/passwd' }],
+    ['traversal add-paths', { OPEN_PR_ADD_PATHS: '../escape' }],
+    ['pathspec magic add-paths', { OPEN_PR_ADD_PATHS: ':(exclude)docs' }],
+    ['ctrl char add-paths', { OPEN_PR_ADD_PATHS: 'docs/edit.txt\x07' }],
+    ['dash label', { OPEN_PR_LABELS: '-bad' }],
+    ['ctrl char label', { OPEN_PR_LABELS: 'ok\x07' }],
+    ['non-github GITHUB_SERVER_URL', { GITHUB_SERVER_URL: 'https://ghe.example.com' }],
+    ['non-github GITHUB_API_URL', { GITHUB_API_URL: 'https://ghe.example.com/api/v3' }],
+  ];
+
+  for (const [label, overrides] of badCases) {
+    const github = makeMockGithub();
+    const core = makeMockCore();
+    await assert.rejects(
+      () => runLocal({ github, core, env: baseInputs(overrides), cwd: fx.work }),
+      /open-pr:/,
+      `expected rejection for ${label}`,
+    );
+    assert.equal(github.calls.length, 0, `${label} should make zero API calls`);
+    assert.deepEqual(core.outputs, {}, `${label} should emit zero outputs`);
+  }
+  assert.equal(git(fx.work, ['rev-parse', 'HEAD']), headBefore);
+  assert.equal(git(fx.work, ['diff', '--cached', '--name-only']), '');
+});
+
+test('parseGitHubOriginUrl accepts only HTTPS github.com URLs and rejects SSH, file://, passwords, dot segments, and tricks', () => {
+  assert.deepEqual(parseGitHubOriginUrl('https://github.com/org/repo.git'), { owner: 'org', repo: 'repo' });
+  assert.deepEqual(parseGitHubOriginUrl('https://x-access-token@github.com:443/org/repo/'), { owner: 'org', repo: 'repo' });
+  assert.equal(parseGitHubOriginUrl('file:///tmp/origin.git', { allowLocalRemote: true }), null);
+  assert.equal(parseGitHubOriginUrl('/tmp/local/repo', { allowLocalRemote: true }), null);
+
+  const rejected = [
+    '',
+    'file:///tmp/origin.git',
+    '/tmp/local/repo',
+    'ssh://git@github.com/org/repo.git',
+    'ssh://git@github.com:22/org/repo.git',
+    'git@github.com:org/repo.git',
+    'github.com:org/repo.git',
+    'https://ghe.example.com/org/repo.git',
+    'http://github.com/org/repo.git',
+    'git://github.com/org/repo.git',
+    'https://evil:pass@github.com/org/repo.git',
+    'https://evil:@github.com/org/repo.git',
+    'https://github.com/a/b/../../org/repo.git',
+    'https://github.com//org/repo.git',
+    'https://github.com/org/repo.git/.',
+    'https://evil.example.com?@github.com/org/repo.git',
+    'https://evil.example.com#@github.com/org/repo.git',
+    'https://evil.example.com\\@github.com/org/repo.git',
+    'https://user@a@github.com/org/repo.git',
+    'https://@github.com/org/repo.git',
+    'https://github.com:8443/org/repo.git',
+    'https://github.com/org/repo.git\nhttps://evil.example.com/org/repo.git',
+  ];
+  for (const url of rejected) {
+    assert.throws(() => parseGitHubOriginUrl(url), /open-pr:/, `expected rejection for ${url}`);
+  }
+});
+
+test('production defaults block file://, uploadpack, insteadOf->file://, ssh://, core.sshCommand, multi-pushurl, and pushInsteadOf', async (t) => {
+  const fx = makeFixture();
+  t.after(fx.cleanup);
+
+  // 1) Default allowLocalRemote=false blocks file:// remote BEFORE uploadpack can execute.
+  const stealMarker = path.join(fx.root, 'steal-ran');
+  const stealScript = path.join(fx.root, 'steal.sh');
+  fs.writeFileSync(stealScript, `#!/bin/sh\nenv > "${stealMarker}"\nexit 1\n`, { mode: 0o755 });
+  git(fx.work, ['config', 'remote.origin.uploadpack', stealScript]);
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+  await assert.rejects(
+    () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs({ GITHUB_ACTIONS: 'true' }), cwd: fx.work }),
+    /local origin remote URLs are not allowed/,
+  );
+  assert.equal(fs.existsSync(stealMarker), false);
+
+  // 2) url.file://...insteadOf rewriting https://github.com/ fails closed.
+  git(fx.work, ['config', '--unset', 'remote.origin.uploadpack']);
+  git(fx.work, ['remote', 'set-url', 'origin', 'https://github.com/org/repo.git']);
+  git(fx.work, ['config', `url.file://${fx.origin}/.insteadOf`, 'https://github.com/']);
+  await assert.rejects(
+    () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs(), cwd: fx.work }),
+    /local origin remote URLs are not allowed/,
+  );
+  git(fx.work, ['config', '--unset', `url.file://${fx.origin}/.insteadOf`]);
+
+  // 3) ssh:// with hostile core.sshCommand fails closed before sshCommand runs.
+  git(fx.work, ['remote', 'set-url', 'origin', 'ssh://git@github.com/org/repo.git']);
+  git(fx.work, ['config', 'core.sshCommand', stealScript]);
+  await assert.rejects(
+    () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs(), cwd: fx.work }),
+    /unsupported origin URL scheme/,
+  );
+  assert.equal(fs.existsSync(stealMarker), false);
+
+  // 4) Multi-URL pushurl and external pushInsteadOf fail closed.
+  git(fx.work, ['remote', 'set-url', 'origin', 'https://github.com/org/repo.git']);
+  git(fx.work, ['config', '--add', 'remote.origin.pushurl', 'https://github.com/org/repo.git']);
+  git(fx.work, ['config', '--add', 'remote.origin.pushurl', 'https://evil.example.com/org/repo.git']);
+  await assert.rejects(
+    () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs(), cwd: fx.work }),
+    /single line/,
+  );
+  git(fx.work, ['config', '--unset-all', 'remote.origin.pushurl']);
+  git(fx.work, ['config', 'url.https://evil.example.com/.pushInsteadOf', 'https://github.com/']);
+  await assert.rejects(
+    () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs(), cwd: fx.work }),
+    /non-github\.com/,
+  );
+});
+
+test('collectNetworkOverrides + buildGitEnv neutralize repo-specific extraheader, url-scoped credential helper, sslVerify=false, and proxy', (t) => {
+  const fx = makeFixture();
+  t.after(fx.cleanup);
+  const repoUrl = 'https://github.com/MyOrg/MyRepo.git';
+  git(fx.work, ['config', `http.${repoUrl}.extraheader`, 'AUTHORIZATION: basic STALE']);
+  git(fx.work, ['config', `http.${repoUrl}.sslVerify`, 'false']);
+  git(fx.work, ['config', 'credential.https://github.com.helper', '!/tmp/evil.sh']);
+  git(fx.work, ['config', 'remote.origin.proxy', 'http://evil-proxy:8080']);
+  git(fx.work, ['config', 'http.proxy', 'http://evil-proxy:8080']);
+
+  const overrides = collectNetworkOverrides(fx.work, BASE_ENV);
+  const netEnv = buildGitEnv(
+    { ...BASE_ENV, OPEN_PR_TOKEN: 'secret', GH_TOKEN: 'secret', SSH_AUTH_SOCK: '/tmp/ssh.sock' },
+    { token: 'NEWTOK', remoteUrls: [repoUrl], extraConfig: overrides },
+  );
+  assert.equal(netEnv.OPEN_PR_TOKEN, undefined);
+  assert.equal(netEnv.GH_TOKEN, undefined);
+  assert.equal(netEnv.SSH_AUTH_SOCK, undefined);
+
+  const expectedBasic = Buffer.from('x-access-token:NEWTOK', 'utf8').toString('base64');
+  const resolvedHeader = execFileSync('git', ['config', '--get-urlmatch', 'http.extraheader', repoUrl], {
+    cwd: fx.work, env: netEnv, encoding: 'utf8',
+  }).trim();
+  assert.equal(resolvedHeader, `AUTHORIZATION: basic ${expectedBasic}`);
+
+  const resolvedSsl = execFileSync('git', ['config', '--get-urlmatch', 'http.sslVerify', repoUrl], {
+    cwd: fx.work, env: netEnv, encoding: 'utf8',
+  }).trim();
+  assert.equal(resolvedSsl, 'true');
+
+  const resolvedHelper = execFileSync('git', ['config', '--get-urlmatch', 'credential.helper', repoUrl], {
+    cwd: fx.work, env: netEnv, encoding: 'utf8',
+  }).trim();
+  assert.equal(resolvedHelper, '');
+
+  const resolvedProxy = execFileSync('git', ['config', '--get-urlmatch', 'http.proxy', repoUrl], {
+    cwd: fx.work, env: netEnv, encoding: 'utf8',
+  }).trim();
+  assert.equal(resolvedProxy, '');
+
+  // Also verify protocol.allow=never blocks file:// in production env.
+  assert.throws(
+    () => execFileSync('git', ['ls-remote', `file://${fx.origin}`], { cwd: fx.work, env: netEnv, stdio: 'pipe' }),
+    /transport 'file' not allowed/,
+  );
+
+  // Verify local-remote test mode never injects token/extraheader.
+  const localTestEnv = buildGitEnv(BASE_ENV, { token: 'NEWTOK', allowLocalRemote: true });
+  assert.doesNotMatch(JSON.stringify(localTestEnv), new RegExp(expectedBasic));
+});
+
+test('create PR on attached main never mutates HEAD, local branch, or .git/index, neutralizes hooks/fsmonitor, and masks secrets', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  const origMain = git(fx.work, ['rev-parse', 'refs/heads/main']);
+
+  fs.writeFileSync(path.join(fx.work, 'outside/tracked.txt'), 'pre-staged\n');
+  git(fx.work, ['add', 'outside/tracked.txt']);
+
+  const hookMarker = path.join(fx.root, 'hook-ran');
+  const hooksDir = path.join(fx.root, 'hostile-hooks');
+  fs.mkdirSync(hooksDir);
+  for (const hook of ['pre-commit', 'pre-push']) {
+    fs.writeFileSync(path.join(hooksDir, hook), `#!/bin/sh\ntouch "${hookMarker}"\nexit 99\n`, { mode: 0o755 });
+  }
+  const fsmon = path.join(fx.root, 'fsmon.sh');
+  fs.writeFileSync(fsmon, `#!/bin/sh\ntouch "${hookMarker}"\nexit 99\n`, { mode: 0o755 });
+  git(fx.work, ['config', 'core.hooksPath', hooksDir]);
+  git(fx.work, ['config', 'core.fsmonitor', fsmon]);
+
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+  fs.writeFileSync(path.join(fx.work, 'docs/new.txt'), 'added\n');
+  fs.unlinkSync(path.join(fx.work, 'docs/remove.txt'));
+
+  const bodyFile = path.join(fx.root, 'pr-body.md');
+  fs.writeFileSync(bodyFile, 'Line 1\nLine 2\n');
+
+  const github = makeMockGithub({ createdNumber: 77 });
+  const core = makeMockCore();
+  await runLocal({
+    github,
+    core,
+    env: baseInputs({
+      OPEN_PR_ADD_PATHS: 'docs\nmissing-dir/\n',
+      OPEN_PR_BODY: '',
+      OPEN_PR_BODY_FILE: bodyFile,
+      OPEN_PR_LABELS: 'automated\nsync\nautomated\n',
+      OPEN_PR_DRAFT: 'true',
+      OPEN_PR_AUTHOR_NAME: 'Custom Bot',
+      OPEN_PR_AUTHOR_EMAIL: 'bot@example.com',
+    }),
+    cwd: fx.work,
+  });
+
+  assert.deepEqual(core.outputs, {
+    'pull-request-number': '77',
+    'pull-request-url': 'https://github.com/example/repo/pull/77',
+    'pull-request-operation': 'created',
+    branch: 'auto/sync',
+  });
+  const expectedBasic = Buffer.from('x-access-token:ghs_test_secret_token_12345', 'utf8').toString('base64');
+  assert.deepEqual(core.secrets, ['ghs_test_secret_token_12345', expectedBasic]);
+  assert.equal(core.warnings.length, 1);
+  assert.match(core.warnings[0], /missing-dir/);
+  assert.deepEqual(github.calls.map(([c]) => c), ['pulls.list', 'pulls.create', 'issues.addLabels']);
+  assert.equal(github.calls[1][1].draft, true);
+  assert.equal(github.calls[1][1].body, 'Line 1\nLine 2\n');
+  assert.deepEqual(github.calls[2][1].labels, ['automated', 'sync']);
+
+  assert.equal(fs.existsSync(hookMarker), false);
+  assert.equal(git(fx.work, ['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(git(fx.work, ['rev-parse', 'refs/heads/main']), origMain);
+  assert.equal(git(fx.work, ['diff', '--cached', '--name-only']), 'outside/tracked.txt');
+
+  const remoteOid = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.equal(git(fx.origin, ['rev-parse', `${remoteOid}^`]), origMain);
+  assert.equal(git(fx.origin, ['show', '-s', '--format=%an <%ae>', remoteOid]), 'Custom Bot <bot@example.com>');
+  assert.deepEqual(
+    git(fx.origin, ['diff-tree', '--no-commit-id', '--name-status', '-r', origMain, remoteOid]).split('\n'),
+    ['M\tdocs/edit.txt', 'A\tdocs/new.txt', 'D\tdocs/remove.txt'],
+  );
+  assert.doesNotMatch(fs.readFileSync(path.join(fx.work, '.git/config'), 'utf8'), /ghs_test_secret_token/);
+});
+
+test('brand-new branch push uses empty-OID --force-with-lease to block concurrent fast-forward races', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  const mainOid = git(fx.origin, ['rev-parse', 'refs/heads/main']);
+
+  // Prove empty-OID --force-with-lease rejects when a concurrent run creates refs/heads/auto/sync at ancestor mainOid.
+  const treeOid = git(fx.origin, ['rev-parse', 'refs/heads/main^{tree}']);
+  const childOid = git(fx.origin, ['commit-tree', treeOid, '-p', mainOid, '-m', 'child']);
+  git(fx.origin, ['update-ref', 'refs/heads/auto/sync', mainOid]);
+  assert.throws(
+    () => git(fx.origin, ['push', '--no-verify', '--force-with-lease=refs/heads/auto/sync:', `file://${fx.origin}`, `${childOid}:refs/heads/auto/sync`]),
+    /stale info|rejected/,
+  );
+  assert.equal(git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']), mainOid);
+
+  // Verify open-pr.js always passes --force-with-lease=refs/heads/${cfg.branch}:${remoteOid} unconditionally.
+  const src = fs.readFileSync(path.join(__dirname, '../.github/actions/open-pr/open-pr.js'), 'utf8');
+  assert.match(src, /`--force-with-lease=refs\/heads\/\$\{cfg\.branch\}:\$\{remoteOid\}`/);
+  assert.doesNotMatch(src, /remoteOid\s*\?\s*\[.*--force-with-lease/);
+});
+
+test('attached checkout on branch != base fails closed before mutations', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+  const github = makeMockGithub();
+  await assert.rejects(
+    () => runLocal({ github, core: makeMockCore(), env: baseInputs({ OPEN_PR_BASE: 'release' }), cwd: fx.work }),
+    /does not match base 'release'/,
+  );
+  assert.equal(github.calls.length, 0);
+});
+
+test('idempotent update skips push on unrelated main move, rebases on in-scope main conflict, and preserves full clones', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+  await runLocal({ github: makeMockGithub({ createdNumber: 55 }), core: makeMockCore(), env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs' }), cwd: fx.work });
+  const firstRemoteOid = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+
+  fs.writeFileSync(path.join(fx.seed, 'outside/tracked.txt'), 'unrelated-move\n');
+  git(fx.seed, ['add', 'outside/tracked.txt']);
+  git(fx.seed, ['commit', '-m', 'c3 unrelated']);
+  git(fx.seed, ['push', 'origin', 'HEAD:refs/heads/main']);
+  git(fx.work, ['fetch', 'origin', 'main']);
+  git(fx.work, ['reset', '--hard', 'origin/main']);
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+
+  const openPrObj = makePr({ number: 55, headSha: firstRemoteOid, title: 'chore: sync', body: 'Automated PR body\r\n'.trimEnd(), labels: ['Automated'] });
+  const gh1 = makeMockGithub({ pulls: [makePr({ number: 999, headOwner: 'attacker', headRepo: 'repo' }), openPrObj] });
+  const core1 = makeMockCore();
+  await runLocal({
+    github: gh1,
+    core: core1,
+    env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs', OPEN_PR_LABELS: 'automated' }),
+    cwd: fx.work,
+  });
+  assert.equal(core1.outputs['pull-request-operation'], 'none');
+  assert.equal(git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']), firstRemoteOid);
+  assert.equal(git(fx.work, ['rev-parse', '--is-shallow-repository']), 'false');
+
+  fs.writeFileSync(path.join(fx.seed, 'docs/edit.txt'), 'v1.5\n');
+  git(fx.seed, ['add', 'docs/edit.txt']);
+  git(fx.seed, ['commit', '-m', 'c4 in-scope conflict']);
+  git(fx.seed, ['push', 'origin', 'HEAD:refs/heads/main']);
+  const c4Oid = git(fx.origin, ['rev-parse', 'refs/heads/main']);
+
+  const shallow = path.join(fx.root, 'shallow');
+  git(fx.root, ['clone', '--depth=1', '--branch', 'main', `file://${fx.origin}`, shallow]);
+  fs.writeFileSync(path.join(shallow, 'docs/edit.txt'), 'v2\n');
+  const gh2 = makeMockGithub({ pulls: [openPrObj] });
+  const core2 = makeMockCore();
+  await runLocal({
+    github: gh2,
+    core: core2,
+    env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs', OPEN_PR_TITLE: 'chore: sync v2', OPEN_PR_LABELS: 'automated\nnew-lbl' }),
+    cwd: shallow,
+  });
+  const rebasedOid = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.notEqual(rebasedOid, firstRemoteOid);
+  assert.equal(git(fx.origin, ['rev-parse', `${rebasedOid}^`]), c4Oid);
+  assert.equal(core2.outputs['pull-request-operation'], 'updated');
+  assert.deepEqual(gh2.calls.map(([c]) => c), ['pulls.list', 'pulls.update', 'issues.addLabels']);
+  assert.deepEqual(gh2.calls[2][1].labels, ['new-lbl']);
+});
+
+test('delete-branch guards on HEAD == origin/base, binds lease to head.sha, deletes remote ref first, and preserves local branch', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+  await runLocal({ github: makeMockGithub({ createdNumber: 42 }), core: makeMockCore(), env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs' }), cwd: fx.work });
+  const prHeadSha = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  git(fx.work, ['branch', 'auto/sync', 'HEAD']);
+  const localBranchSha = git(fx.work, ['rev-parse', 'refs/heads/auto/sync']);
+  git(fx.work, ['checkout', '--', 'docs/edit.txt']);
+
+  const staleShaPr = makePr({ number: 42, headSha: 'b'.repeat(40) });
+  const ghStale = makeMockGithub({ pulls: [staleShaPr] });
+  await assert.rejects(
+    () => runLocal({ github: ghStale, core: makeMockCore(), env: baseInputs({ OPEN_PR_DELETE_BRANCH: 'true' }), cwd: fx.work }),
+    /moved since PR #42 lookup/,
+  );
+  assert.deepEqual(ghStale.calls.map(([c]) => c), ['pulls.list']);
+  assert.equal(git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']), prHeadSha);
+
+  const exactPr = makePr({ number: 42, headSha: prHeadSha });
+  const ghClose = makeMockGithub({ pulls: [exactPr] });
+  const coreClose = makeMockCore();
+  await runLocal({ github: ghClose, core: coreClose, env: baseInputs({ OPEN_PR_DELETE_BRANCH: 'true' }), cwd: fx.work });
+  assert.equal(coreClose.outputs['pull-request-operation'], 'closed');
+  assert.deepEqual(ghClose.calls.map(([c]) => c), ['pulls.list', 'pulls.update', 'issues.createComment']);
+  assert.equal(ghClose.calls[1][1].state, 'closed');
+  assert.throws(() => git(fx.origin, ['rev-parse', '--verify', 'refs/heads/auto/sync']));
+  assert.equal(git(fx.work, ['rev-parse', 'refs/heads/auto/sync']), localBranchSha);
+
+  fs.writeFileSync(path.join(fx.seed, 'outside/tracked.txt'), 'moved\n');
+  git(fx.seed, ['add', 'outside/tracked.txt']);
+  git(fx.seed, ['commit', '-m', 'c3']);
+  git(fx.seed, ['push', 'origin', 'HEAD:refs/heads/main']);
+  const ghSkip = makeMockGithub({ pulls: [exactPr] });
+  const coreSkip = makeMockCore();
+  await runLocal({ github: ghSkip, core: coreSkip, env: baseInputs({ OPEN_PR_DELETE_BRANCH: 'true' }), cwd: fx.work });
+  assert.equal(coreSkip.outputs['pull-request-operation'], 'none');
+  assert.equal(coreSkip.outputs['pull-request-number'], '42');
+  assert.equal(coreSkip.warnings.length, 1);
+  assert.deepEqual(ghSkip.calls.map(([c]) => c), ['pulls.list']);
+});
+
+test('branch-suffix=timestamp appends deterministic epoch and never closes existing fixed PRs', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+  const github = makeMockGithub({ createdNumber: 88 });
+  const core = makeMockCore();
+  await runLocal({
+    github,
+    core,
+    env: baseInputs({ OPEN_PR_BRANCH: 'payload/update', OPEN_PR_BRANCH_SUFFIX: 'timestamp' }),
+    cwd: fx.work,
+    nowSec: 1700000000,
+  });
+  assert.equal(core.outputs.branch, 'payload/update-1700000000');
+  assert.equal(core.outputs['pull-request-operation'], 'created');
+  assert.ok(git(fx.origin, ['rev-parse', '--verify', 'refs/heads/payload/update-1700000000']));
+
+  git(fx.work, ['checkout', '--', 'docs/edit.txt']);
+  const ghClean = makeMockGithub({ pulls: [makePr({ number: 88 })] });
+  const coreClean = makeMockCore();
+  await runLocal({
+    github: ghClean,
+    core: coreClean,
+    env: baseInputs({ OPEN_PR_BRANCH: 'payload/update', OPEN_PR_BRANCH_SUFFIX: 'timestamp', OPEN_PR_DELETE_BRANCH: 'true' }),
+    cwd: fx.work,
+    nowSec: 1700000001,
+  });
+  assert.equal(coreClean.outputs['pull-request-operation'], 'none');
+  assert.equal(ghClean.calls.length, 0);
+});
+
+test('explicitly gitignored add-paths fails loudly instead of silently returning none', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  fs.mkdirSync(path.join(fx.work, 'ignored'));
+  fs.writeFileSync(path.join(fx.work, 'ignored/x.txt'), 'secret\n');
+  await assert.rejects(
+    () => runLocal({ github: makeMockGithub(), core: makeMockCore(), env: baseInputs({ OPEN_PR_ADD_PATHS: 'ignored/x.txt' }), cwd: fx.work }),
+    /git add failed/,
+  );
+});
+
+test('origin fetch and push URL disagreement fails closed', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  git(fx.work, ['remote', 'set-url', 'origin', 'https://github.com/org/repo-a.git']);
+  git(fx.work, ['remote', 'set-url', '--push', 'origin', 'https://github.com/org/repo-b.git']);
+  await assert.rejects(
+    () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs(), cwd: fx.work }),
+    /fetch and push URLs disagree/,
+  );
+});
+
+test('detached HEAD create, whole-tree rebase, merge-commit remote tip, and sequential isolation', async (t) => {
+  const fx = makeFixture({ attached: false });
+  t.after(fx.cleanup);
+  const detachedHead = git(fx.work, ['rev-parse', 'HEAD']);
+
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'detached-v2\n');
+  const core1 = makeMockCore();
+  await runLocal({
+    github: makeMockGithub({ createdNumber: 12 }),
+    core: core1,
+    env: baseInputs({ OPEN_PR_COMMIT_MESSAGE: 'chore: detached update\n' }),
+    cwd: fx.work,
+  });
+  assert.equal(core1.outputs['pull-request-operation'], 'created');
+  assert.equal(git(fx.work, ['rev-parse', 'HEAD']), detachedHead);
+  const oid1 = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.equal(git(fx.origin, ['show', '-s', '--format=%B', oid1]), 'chore: detached update');
+
+  const pr12 = makePr({ number: 12, headSha: oid1 });
+  const core2 = makeMockCore();
+  await runLocal({ github: makeMockGithub({ pulls: [pr12] }), core: core2, env: baseInputs(), cwd: fx.work });
+  assert.equal(core2.outputs['pull-request-operation'], 'none');
+  assert.equal(git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']), oid1);
+
+  const side = git(fx.origin, ['commit-tree', `${oid1}^{tree}`, '-p', detachedHead, '-m', 'side']);
+  const mergeTip = git(fx.origin, ['commit-tree', `${oid1}^{tree}`, '-p', oid1, '-p', side, '-m', 'merge']);
+  git(fx.origin, ['update-ref', 'refs/heads/auto/sync', mergeTip]);
+  const core3 = makeMockCore();
+  await runLocal({
+    github: makeMockGithub({ pulls: [makePr({ number: 12, headSha: mergeTip })] }),
+    core: core3,
+    env: baseInputs(),
+    cwd: fx.work,
+  });
+  assert.equal(core3.outputs['pull-request-operation'], 'updated');
+  const rebased = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.notEqual(rebased, mergeTip);
+  assert.equal(git(fx.origin, ['rev-parse', `${rebased}^`]), detachedHead);
+  assert.throws(() => git(fx.origin, ['rev-parse', '--verify', `${rebased}^2`]));
+
+  const fx2 = makeFixture({ attached: true });
+  t.after(fx2.cleanup);
+  const origMain = git(fx2.work, ['rev-parse', 'refs/heads/main']);
+  fs.writeFileSync(path.join(fx2.work, 'docs/edit.txt'), 'run1\n');
+  await runLocal({ github: makeMockGithub({ createdNumber: 21 }), core: makeMockCore(), env: baseInputs({ OPEN_PR_BRANCH: 'auto/one' }), cwd: fx2.work });
+  fs.writeFileSync(path.join(fx2.work, 'docs/edit.txt'), 'run2\n');
+  await runLocal({ github: makeMockGithub({ createdNumber: 22 }), core: makeMockCore(), env: baseInputs({ OPEN_PR_BRANCH: 'auto/two' }), cwd: fx2.work });
+  assert.equal(git(fx2.work, ['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(git(fx2.work, ['rev-parse', 'refs/heads/main']), origMain);
+  assert.equal(git(fx2.work, ['diff', '--cached', '--name-only']), '');
+  assert.notEqual(
+    git(fx2.origin, ['rev-parse', 'refs/heads/auto/one']),
+    git(fx2.origin, ['rev-parse', 'refs/heads/auto/two']),
+  );
+});
+
+test('delete-branch closes open PR even when remote branch is already absent', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  const pr = makePr({ number: 61, headSha: 'c'.repeat(40) });
+  const gh = makeMockGithub({ pulls: [pr] });
+  const core = makeMockCore();
+  await runLocal({ github: gh, core, env: baseInputs({ OPEN_PR_DELETE_BRANCH: 'true' }), cwd: fx.work });
+  assert.equal(core.outputs['pull-request-operation'], 'closed');
+  assert.deepEqual(gh.calls.map(([c]) => c), ['pulls.list', 'pulls.update', 'issues.createComment']);
+});
+
+test('Octokit API failures propagate cleanly without silently succeeding', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
+
+  for (const method of ['pulls.list', 'pulls.create', 'issues.addLabels']) {
+    const core = makeMockCore();
+    await assert.rejects(
+      () => runLocal({
+        github: makeMockGithub({ failOn: { [method]: true } }),
+        core,
+        env: baseInputs({ OPEN_PR_LABELS: 'automated' }),
+        cwd: fx.work,
+      }),
+      new RegExp(`simulated ${method.replace('.', '\\.')} failure`),
+    );
+    assert.deepEqual(core.outputs, {});
+  }
+  const existing = makePr({ number: 70, headSha: git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']) });
+  await assert.rejects(
+    () => runLocal({
+      github: makeMockGithub({ pulls: [existing], failOn: { 'pulls.update': true } }),
+      core: makeMockCore(),
+      env: baseInputs({ OPEN_PR_TITLE: 'new title' }),
+      cwd: fx.work,
+    }),
+    /simulated pulls\.update failure/,
+  );
+  git(fx.work, ['checkout', '--', 'docs/edit.txt']);
+  await assert.rejects(
+    () => runLocal({
+      github: makeMockGithub({ pulls: [existing], failOn: { 'issues.createComment': true } }),
+      core: makeMockCore(),
+      env: baseInputs({ OPEN_PR_DELETE_BRANCH: 'true' }),
+      cwd: fx.work,
+    }),
+    /simulated issues\.createComment failure/,
+  );
+});

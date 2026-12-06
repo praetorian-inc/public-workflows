@@ -1,0 +1,125 @@
+name: Open Pull Request
+description: >-
+  Stage working-tree changes into an isolated index, commit via git plumbing
+  without mutating HEAD, local branches, or .git/index, push with memory-only
+  Git auth (compatible with actions/checkout persist-credentials: false), and
+  idempotently create, update, or close a GitHub pull request via Octokit.
+
+inputs:
+  token:
+    description: >-
+      GitHub token with contents:write and pull-requests:write. Requested labels
+      should already exist in the repository (auto-creating missing labels also
+      depends on issues:write permissions).
+    required: true
+  branch:
+    description: Target head branch name for the pull request.
+    required: true
+  branch-suffix:
+    description: >-
+      Optional suffix mode appended to branch ("" or "timestamp").
+    required: false
+    default: ""
+  base:
+    description: Target base branch for the pull request.
+    required: false
+    default: "main"
+  add-paths:
+    description: >-
+      Newline-separated repository-relative paths to stage. When empty, the
+      entire working tree is staged. Entries matching neither the working tree
+      nor HEAD are skipped with a warning.
+    required: false
+    default: ""
+  commit-message:
+    description: Git commit message.
+    required: true
+  title:
+    description: Pull request title (single line).
+    required: true
+  body:
+    description: >-
+      Pull request body text. Mutually exclusive with body-file.
+    required: false
+    default: ""
+  body-file:
+    description: >-
+      Path to a readable non-symlink regular file containing the pull request
+      body. Mutually exclusive with body.
+    required: false
+    default: ""
+  labels:
+    description: >-
+      Newline-separated label names to apply to the pull request. Labels should
+      already exist in the repository (pull-requests:write attaches existing
+      labels).
+    required: false
+    default: ""
+  draft:
+    description: >-
+      Open newly created pull requests as drafts ("true" or "false").
+    required: false
+    default: "false"
+  delete-branch:
+    description: >-
+      When "true" and no changes remain on a fixed branch (branch-suffix == ""),
+      if HEAD matches origin/<base>, delete the remote branch and close the open
+      PR for head=branch and base=base without modifying local branches. When
+      HEAD differs from origin/<base>, logs a warning and emits operation=none.
+    required: false
+    default: "false"
+  author-name:
+    description: Git commit author and committer name.
+    required: false
+    default: "github-actions[bot]"
+  author-email:
+    description: Git commit author and committer email.
+    required: false
+    default: "41898282+github-actions[bot]@users.noreply.github.com"
+
+outputs:
+  pull-request-number:
+    description: >-
+      Pull request number for created, updated, closed, or unchanged open pull
+      requests; empty when no pull request was acted on.
+    value: ${{ steps.open-pr.outputs.pull-request-number }}
+  pull-request-url:
+    description: >-
+      Pull request URL for created, updated, closed, or unchanged open pull
+      requests; empty when no pull request was acted on.
+    value: ${{ steps.open-pr.outputs.pull-request-url }}
+  pull-request-operation:
+    description: Operation performed (created, updated, closed, or none).
+    value: ${{ steps.open-pr.outputs.pull-request-operation }}
+  branch:
+    description: Effective head branch name resolved or pushed.
+    value: ${{ steps.open-pr.outputs.branch }}
+
+runs:
+  using: composite
+  steps:
+    - name: Commit, push, and open pull request
+      id: open-pr
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+      with:
+        github-token: ${{ inputs.token }}
+        script: |
+          const path = require('node:path');
+          const openPr = require(path.join(process.env.ACTION_PATH, 'open-pr.js'));
+          await openPr({ github, context, core });
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        OPEN_PR_TOKEN: ${{ inputs.token }}
+        OPEN_PR_BRANCH: ${{ inputs.branch }}
+        OPEN_PR_BRANCH_SUFFIX: ${{ inputs.branch-suffix }}
+        OPEN_PR_BASE: ${{ inputs.base }}
+        OPEN_PR_ADD_PATHS: ${{ inputs.add-paths }}
+        OPEN_PR_COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        OPEN_PR_TITLE: ${{ inputs.title }}
+        OPEN_PR_BODY: ${{ inputs.body }}
+        OPEN_PR_BODY_FILE: ${{ inputs.body-file }}
+        OPEN_PR_LABELS: ${{ inputs.labels }}
+        OPEN_PR_DRAFT: ${{ inputs.draft }}
+        OPEN_PR_DELETE_BRANCH: ${{ inputs.delete-branch }}
+        OPEN_PR_AUTHOR_NAME: ${{ inputs.author-name }}
+        OPEN_PR_AUTHOR_EMAIL: ${{ inputs.author-email }}
