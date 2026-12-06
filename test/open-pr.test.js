@@ -563,6 +563,58 @@ test('explicitly gitignored add-paths and submodule gitlinks fail loudly', async
   );
 });
 
+test('covers existing remote branch without open PR, deleted tracked add-paths entry, and default empty add-paths', async (t) => {
+  const fx = makeRepo({ attached: true });
+  t.after(fx.cleanup);
+
+  // 1) Deleted tracked file passed explicitly in add-paths (absent on disk, present in HEAD via ls-files --cached).
+  fs.unlinkSync(path.join(fx.work, 'docs/remove.txt'));
+  const ghDel = makeMockGithub({
+    refs: { 'heads/main': fx.c1, 'heads/auto/sync': 'e'.repeat(40) },
+    commits: { [fx.c1]: { sha: fx.c1, tree: { sha: fx.c1Tree }, parents: [] } },
+    pulls: [],
+    createdNumber: 66,
+  });
+  const coreDel = makeMockCore();
+  await openPr({
+    github: ghDel,
+    context: DEFAULT_CTX,
+    core: coreDel,
+    env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs/remove.txt' }),
+    cwd: fx.work,
+  });
+  assert.equal(coreDel.outputs['pull-request-operation'], 'created');
+  assert.equal(coreDel.warnings.length, 0);
+  // Existing remote branch with NO open PR -> force updateRef + pulls.create (not createRef).
+  assert.equal(ghDel.calls.some(([c]) => c === 'git.createRef'), false);
+  assert.equal(ghDel.calls.find(([c]) => c === 'git.updateRef')[1].force, true);
+  assert.equal(ghDel.calls.some(([c]) => c === 'pulls.create'), true);
+  assert.deepEqual(ghDel.calls.find(([c]) => c === 'git.createTree')[1].tree, [
+    { path: 'docs/remove.txt', mode: '100644', type: 'blob', sha: null },
+  ]);
+
+  // 2) Default empty add-paths stages all working-tree changes across directories.
+  fs.writeFileSync(path.join(fx.work, 'outside/tracked.txt'), 'changed-all\n');
+  const ghAll = makeMockGithub({
+    refs: { 'heads/main': fx.c1 },
+    commits: { [fx.c1]: { sha: fx.c1, tree: { sha: fx.c1Tree }, parents: [] } },
+    createdNumber: 67,
+  });
+  const coreAll = makeMockCore();
+  await openPr({
+    github: ghAll,
+    context: DEFAULT_CTX,
+    core: coreAll,
+    env: baseInputs({ OPEN_PR_ADD_PATHS: '' }),
+    cwd: fx.work,
+  });
+  assert.equal(coreAll.outputs['pull-request-operation'], 'created');
+  assert.deepEqual(
+    ghAll.calls.find(([c]) => c === 'git.createTree')[1].tree.map((e) => e.path).sort(),
+    ['docs/remove.txt', 'outside/tracked.txt'],
+  );
+});
+
 test('default env === process.env scrubs SECRET_ENV_KEYS from process.env', async (t) => {
   const fx = makeRepo({ attached: true });
   t.after(fx.cleanup);
