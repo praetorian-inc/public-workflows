@@ -1265,6 +1265,7 @@ First-party composite action that stages working-tree changes into an isolated t
 - Requires `git` on `PATH` and standard GitHub-hosted runners (`actions/github-script@v7` provides Node 20, `@octokit/rest`, and `@actions/core`).
 - Supports `https://github.com/<owner>/<repo>[.git]` remotes only (`GITHUB_SERVER_URL=https://github.com`, `GITHUB_API_URL=https://api.github.com`); non-`github.com` hosts, `ssh://`/SCP/`file://` remotes, embedded passwords, multi-URL `pushurl`, and `insteadOf`/`pushInsteadOf` rewrites fail closed, and Git transport is locked to `protocol.allow=never` + `protocol.https.allow=always`.
 - Only touches the remote head branch (`origin`). Never mutates local `HEAD`, local branch refs, or `.git/index`, and neutralizes `core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`, URL-scoped `credential.*.helper`, and stale `http.*.extraheader`/`sslVerify`/`proxy` config on every `git` invocation.
+- `branch` is **action-owned**: the action force-updates `refs/heads/<branch>` via `--force-with-lease` to a single commit on `HEAD`, including when the remote branch already exists with no open PR (such as after a merged/closed PR with auto-delete disabled or a retry after a failed `pulls.create`). Always pass a dedicated automation branch (never a shared or long-lived branch like `release` or `develop`), or use `branch-suffix: "timestamp"`, and rely on GitHub branch protection / rulesets for protected branches.
 - If the checkout is attached to a local branch other than `base`, the action fails closed (detached `HEAD` and checkouts on `base` are accepted).
 
 **Minimal caller** (pair with `persist-credentials: false`):
@@ -1307,14 +1308,14 @@ jobs:
 | Input | Required | Default | Purpose |
 |---|---|---|---|
 | `token` | yes | — | GitHub token with `contents: write` and `pull-requests: write`. Requested labels should already exist in the repository (`issues: write` is required only if GitHub must auto-create missing labels). |
-| `branch` | yes | — | Target PR head branch name (must differ from `base`). |
+| `branch` | yes | — | Dedicated automation PR head branch name (must differ from `base`). Force-updated via `--force-with-lease` even when no open PR exists; never pass a shared/long-lived branch. |
 | `branch-suffix` | no | `""` | Optional suffix mode: `""` (fixed branch) or `"timestamp"` (appends `-<epoch>`). |
 | `base` | no | `"main"` | Target PR base branch name. |
 | `add-paths` | no | `""` | Newline-separated repo-relative paths to stage. Empty stages the full working tree. Entries absent from both the working tree and `HEAD` are skipped with a warning; explicitly `.gitignore`d paths fail loudly. On existing PRs, pushes are skipped when the PR tip and its single parent already match the new tree and `HEAD` on `add-paths` (or whole tree); if `base` moved on an in-scope path, the PR branch is rebased onto `HEAD`. |
 | `commit-message` | yes | — | Git commit message (may be multiline). |
 | `title` | yes | — | Pull request title (single line). |
 | `body` | no | `""` | Pull request body text (mutually exclusive with `body-file`). |
-| `body-file` | no | `""` | Path to a readable non-symlink regular file containing the PR body (mutually exclusive with `body`). |
+| `body-file` | no | `""` | Path to a readable non-symlink regular file inside the repository workspace or `RUNNER_TEMP` (no symlink components or `..`) containing the PR body (mutually exclusive with `body`). |
 | `labels` | no | `""` | Newline-separated label names to apply (missing labels only on existing PRs). |
 | `draft` | no | `"false"` | Open newly created PRs as drafts (`"true"` or `"false"`). |
 | `delete-branch` | no | `"false"` | When `"true"` and no changes remain on a fixed branch (`branch-suffix == ""`), if `HEAD` matches `origin/<base>`, deletes the remote branch (lease-bound to `openPr.head.sha`), closes the open PR, and posts a comment without touching local branches. When `HEAD` differs from `origin/<base>`, emits a warning and `pull-request-operation=none`. |

@@ -13,7 +13,13 @@ inputs:
       depends on issues:write permissions).
     required: true
   branch:
-    description: Target head branch name for the pull request.
+    description: >-
+      Dedicated automation head branch name for the pull request (must differ
+      from base). This branch is action-owned and force-updated via
+      --force-with-lease to a single commit on base, including when it already
+      exists without an open PR (e.g., after a merged/closed PR or a retried
+      pulls.create failure). Do not pass a shared/long-lived branch such as
+      release or develop; use branch-suffix: "timestamp" for unique branches.
     required: true
   branch-suffix:
     description: >-
@@ -44,8 +50,9 @@ inputs:
     default: ""
   body-file:
     description: >-
-      Path to a readable non-symlink regular file containing the pull request
-      body. Mutually exclusive with body.
+      Path to a readable non-symlink regular file inside the repository
+      workspace or RUNNER_TEMP containing the pull request body. Mutually
+      exclusive with body.
     required: false
     default: ""
   labels:

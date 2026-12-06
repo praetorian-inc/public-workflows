@@ -176,9 +176,16 @@ test('fail-closed input validation rejects invalid inputs with zero git or API m
   const fx = makeFixture();
   t.after(fx.cleanup);
   const headBefore = git(fx.work, ['rev-parse', 'HEAD']);
-  const symlinkPath = path.join(fx.root, 'body-link.md');
-  fs.writeFileSync(path.join(fx.root, 'real-body.md'), 'hello\n');
-  fs.symlinkSync(path.join(fx.root, 'real-body.md'), symlinkPath);
+  const outsideFile = path.join(fx.root, 'outside-body.md');
+  fs.writeFileSync(outsideFile, 'outside secret\n');
+  const insideBody = path.join(fx.work, 'docs/real-body.md');
+  fs.writeFileSync(insideBody, 'hello\n');
+  const symlinkLeaf = path.join(fx.work, 'body-link.md');
+  fs.symlinkSync(insideBody, symlinkLeaf);
+  const symlinkDirOut = path.join(fx.work, 'link-out');
+  fs.symlinkSync(fx.root, symlinkDirOut);
+  const symlinkDirIn = path.join(fx.work, 'link-in');
+  fs.symlinkSync(path.join(fx.work, 'docs'), symlinkDirIn);
 
   const badCases = [
     ['empty token', { OPEN_PR_TOKEN: '' }],
@@ -194,10 +201,14 @@ test('fail-closed input validation rejects invalid inputs with zero git or API m
     ['invalid delete-branch bool', { OPEN_PR_DELETE_BRANCH: '1' }],
     ['empty commit-message', { OPEN_PR_COMMIT_MESSAGE: '   \n ' }],
     ['multiline title', { OPEN_PR_TITLE: 'line1\nline2' }],
-    ['body and body-file both set', { OPEN_PR_BODY: 'a', OPEN_PR_BODY_FILE: path.join(fx.root, 'real-body.md') }],
+    ['body and body-file both set', { OPEN_PR_BODY: 'a', OPEN_PR_BODY_FILE: 'docs/real-body.md' }],
     ['body-file dash', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: '-' }],
-    ['body-file symlink', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: symlinkPath }],
-    ['body-file missing', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: path.join(fx.root, 'nope.md') }],
+    ['body-file symlink leaf', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: 'body-link.md' }],
+    ['body-file symlinked parent outside workspace', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: 'link-out/outside-body.md' }],
+    ['body-file symlinked parent inside workspace', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: 'link-in/real-body.md' }],
+    ['body-file absolute outside workspace', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: outsideFile }],
+    ['body-file dotdot traversal', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: '../outside-body.md' }],
+    ['body-file missing', { OPEN_PR_BODY: '', OPEN_PR_BODY_FILE: 'docs/nope.md' }],
     ['whitespace-only add-paths', { OPEN_PR_ADD_PATHS: '   \n\t ' }],
     ['dash add-paths', { OPEN_PR_ADD_PATHS: '-flag' }],
     ['absolute add-paths', { OPEN_PR_ADD_PATHS: '/etc/passwd' }],
@@ -295,7 +306,7 @@ test('production defaults block file://, uploadpack, insteadOf->file://, ssh://,
   );
   assert.equal(fs.existsSync(stealMarker), false);
 
-  // 4) Multi-URL pushurl and external pushInsteadOf fail closed.
+  // 4) Multi-URL pushurl, external pushInsteadOf, and external HTTPS insteadOf fail closed.
   git(fx.work, ['remote', 'set-url', 'origin', 'https://github.com/org/repo.git']);
   git(fx.work, ['config', '--add', 'remote.origin.pushurl', 'https://github.com/org/repo.git']);
   git(fx.work, ['config', '--add', 'remote.origin.pushurl', 'https://evil.example.com/org/repo.git']);
@@ -305,6 +316,12 @@ test('production defaults block file://, uploadpack, insteadOf->file://, ssh://,
   );
   git(fx.work, ['config', '--unset-all', 'remote.origin.pushurl']);
   git(fx.work, ['config', 'url.https://evil.example.com/.pushInsteadOf', 'https://github.com/']);
+  await assert.rejects(
+    () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs(), cwd: fx.work }),
+    /non-github\.com/,
+  );
+  git(fx.work, ['config', '--unset-all', 'url.https://evil.example.com/.pushInsteadOf']);
+  git(fx.work, ['config', 'url.https://evil.example.com/.insteadOf', 'https://github.com/']);
   await assert.rejects(
     () => openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core: makeMockCore(), env: baseInputs(), cwd: fx.work }),
     /non-github\.com/,
@@ -385,7 +402,9 @@ test('create PR on attached main never mutates HEAD, local branch, or .git/index
   fs.writeFileSync(path.join(fx.work, 'docs/new.txt'), 'added\n');
   fs.unlinkSync(path.join(fx.work, 'docs/remove.txt'));
 
-  const bodyFile = path.join(fx.root, 'pr-body.md');
+  const runnerTemp = path.join(fx.root, 'runner-temp');
+  fs.mkdirSync(runnerTemp);
+  const bodyFile = path.join(runnerTemp, 'pr-body.md');
   fs.writeFileSync(bodyFile, 'Line 1\nLine 2\n');
 
   const github = makeMockGithub({ createdNumber: 77 });
@@ -394,6 +413,7 @@ test('create PR on attached main never mutates HEAD, local branch, or .git/index
     github,
     core,
     env: baseInputs({
+      RUNNER_TEMP: runnerTemp,
       OPEN_PR_ADD_PATHS: 'docs\nmissing-dir/\n',
       OPEN_PR_BODY: '',
       OPEN_PR_BODY_FILE: bodyFile,
@@ -520,6 +540,22 @@ test('idempotent update skips push on unrelated main move, rebases on in-scope m
   assert.equal(core2.outputs['pull-request-operation'], 'updated');
   assert.deepEqual(gh2.calls.map(([c]) => c), ['pulls.list', 'pulls.update', 'issues.addLabels']);
   assert.deepEqual(gh2.calls[2][1].labels, ['new-lbl']);
+
+  // Nested file change under add-paths directory while top-level file is unchanged MUST push.
+  fs.mkdirSync(path.join(shallow, 'docs/sub'), { recursive: true });
+  fs.writeFileSync(path.join(shallow, 'docs/sub/nested.txt'), 'nested-v1\n');
+  const prAfterRebase = makePr({ number: 55, headSha: rebasedOid, title: 'chore: sync v2', labels: ['automated', 'new-lbl'] });
+  const core3 = makeMockCore();
+  await runLocal({
+    github: makeMockGithub({ pulls: [prAfterRebase] }),
+    core: core3,
+    env: baseInputs({ OPEN_PR_ADD_PATHS: 'docs', OPEN_PR_TITLE: 'chore: sync v2', OPEN_PR_LABELS: 'automated\nnew-lbl' }),
+    cwd: shallow,
+  });
+  const nestedOid = git(fx.origin, ['rev-parse', 'refs/heads/auto/sync']);
+  assert.notEqual(nestedOid, rebasedOid);
+  assert.equal(core3.outputs['pull-request-operation'], 'updated');
+  assert.equal(git(fx.origin, ['show', `${nestedOid}:docs/sub/nested.txt`]), 'nested-v1');
 });
 
 test('delete-branch guards on HEAD == origin/base, binds lease to head.sha, deletes remote ref first, and preserves local branch', async (t) => {
@@ -723,4 +759,121 @@ test('Octokit API failures propagate cleanly without silently succeeding', async
     }),
     /simulated issues\.createComment failure/,
   );
+});
+
+test('production HTTPS origin runs resolveRepoTarget -> buildNetOpts -> authenticated ls-remote/push end-to-end', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  const httpsOrigin = 'https://github.com/custom-org/custom-repo.git';
+  git(fx.work, ['remote', 'set-url', 'origin', httpsOrigin]);
+  git(fx.work, ['config', `http.${httpsOrigin}.extraheader`, 'AUTHORIZATION: basic STALE']);
+  git(fx.work, ['config', 'credential.https://github.com.helper', '!/tmp/evil.sh']);
+
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const shimDir = path.join(fx.root, 'bin');
+  const captureLog = path.join(fx.root, 'git-net-capture.jsonl');
+  fs.mkdirSync(shimDir);
+  const shimPath = path.join(shimDir, 'git');
+  fs.writeFileSync(shimPath, [
+    `#!${process.execPath}`,
+    'const { spawnSync } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    'const args = process.argv.slice(2);',
+    'const sub = args[0];',
+    'if (sub === "ls-remote" || sub === "push" || sub === "fetch") {',
+    '  const cfg = [];',
+    '  const n = Number(process.env.GIT_CONFIG_COUNT || 0);',
+    '  for (let i = 0; i < n; i++) cfg.push([process.env[`GIT_CONFIG_KEY_${i}`], process.env[`GIT_CONFIG_VALUE_${i}`]]);',
+    `  fs.appendFileSync(${JSON.stringify(captureLog)}, JSON.stringify({ sub, args, cfg }) + "\\n");`,
+    '  const rewritten = args.map((a) => (a === "origin" ? ' + JSON.stringify(`file://${fx.origin}`) + ' : a));',
+    '  const env = { ...process.env };',
+    '  env[`GIT_CONFIG_KEY_${n}`] = "protocol.file.allow";',
+    '  env[`GIT_CONFIG_VALUE_${n}`] = "always";',
+    '  env.GIT_CONFIG_COUNT = String(n + 1);',
+    `  const r = spawnSync(${JSON.stringify(realGit)}, rewritten, { env, stdio: "inherit" });`,
+    '  process.exit(r.status ?? 1);',
+    '}',
+    `const r = spawnSync(${JSON.stringify(realGit)}, args, { env: process.env, stdio: "inherit" });`,
+    'process.exit(r.status ?? 1);',
+  ].join('\n'), { mode: 0o755 });
+
+  fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'https-e2e\n');
+  fs.writeFileSync(path.join(fx.work, 'docs/body.md'), 'workspace body\n');
+  const github = makeMockGithub({ createdNumber: 91 });
+  const core = makeMockCore();
+  await openPr({
+    github,
+    context: DEFAULT_CTX,
+    core,
+    env: baseInputs({
+      PATH: `${shimDir}:${BASE_ENV.PATH}`,
+      OPEN_PR_ADD_PATHS: 'docs/edit.txt',
+      OPEN_PR_BODY: '',
+      OPEN_PR_BODY_FILE: 'docs/body.md',
+    }),
+    cwd: fx.work,
+  });
+
+  assert.equal(core.outputs['pull-request-operation'], 'created');
+  assert.equal(github.calls[0][1].owner, 'custom-org');
+  assert.equal(github.calls[0][1].repo, 'custom-repo');
+  assert.equal(github.calls[1][1].owner, 'custom-org');
+  assert.equal(github.calls[1][1].repo, 'custom-repo');
+  assert.equal(github.calls[1][1].body, 'workspace body\n');
+  assert.equal(git(fx.origin, ['show', 'refs/heads/auto/sync:docs/edit.txt']), 'https-e2e');
+
+  const expectedBasic = Buffer.from('x-access-token:ghs_test_secret_token_12345', 'utf8').toString('base64');
+  const records = fs.readFileSync(captureLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(records.map((r) => r.sub), ['ls-remote', 'push']);
+  for (const rec of records) {
+    const entries = rec.cfg;
+    assert.ok(entries.some(([k, v]) => k === 'protocol.allow' && v === 'never'));
+    assert.ok(entries.some(([k, v]) => k === 'protocol.https.allow' && v === 'always'));
+    assert.ok(entries.some(([k, v]) => k === `http.${httpsOrigin}.extraheader` && v === `AUTHORIZATION: basic ${expectedBasic}`));
+    assert.ok(entries.some(([k, v]) => k === 'credential.https://github.com.helper' && v === ''));
+  }
+});
+
+test('default env === process.env scrubs all SECRET_ENV_KEYS from process.env', async (t) => {
+  const fx = makeFixture({ attached: true });
+  t.after(fx.cleanup);
+  const managedKeys = [
+    'OPEN_PR_TOKEN', 'INPUT_GITHUB-TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN',
+    'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
+    'OPEN_PR_BRANCH', 'OPEN_PR_BASE', 'OPEN_PR_COMMIT_MESSAGE',
+    'OPEN_PR_TITLE', 'OPEN_PR_BODY', 'OPEN_PR_ADD_PATHS', 'OPEN_PR_LABELS',
+    'OPEN_PR_BODY_FILE', 'OPEN_PR_BRANCH_SUFFIX', 'OPEN_PR_DRAFT', 'OPEN_PR_DELETE_BRANCH',
+  ];
+  const saved = Object.fromEntries(managedKeys.map((k) => [k, process.env[k]]));
+  t.after(() => {
+    for (const k of managedKeys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  process.env.OPEN_PR_TOKEN = 'ghs_proc_env_secret';
+  process.env['INPUT_GITHUB-TOKEN'] = 'ghs_input_secret';
+  process.env.GH_TOKEN = 'ghs_gh_secret';
+  process.env.GITHUB_TOKEN = 'ghs_github_secret';
+  process.env.GH_ENTERPRISE_TOKEN = 'ghs_ghe1';
+  process.env.GITHUB_ENTERPRISE_TOKEN = 'ghs_ghe2';
+  process.env.OPEN_PR_BRANCH = 'auto/sync';
+  process.env.OPEN_PR_BASE = 'main';
+  process.env.OPEN_PR_COMMIT_MESSAGE = 'chore: scrub test';
+  process.env.OPEN_PR_TITLE = 'chore: scrub';
+  process.env.OPEN_PR_BODY = 'body';
+  delete process.env.OPEN_PR_BODY_FILE;
+  delete process.env.OPEN_PR_ADD_PATHS;
+  delete process.env.OPEN_PR_LABELS;
+  delete process.env.OPEN_PR_BRANCH_SUFFIX;
+  delete process.env.OPEN_PR_DRAFT;
+  delete process.env.OPEN_PR_DELETE_BRANCH;
+
+  const core = makeMockCore();
+  await openPr({ github: makeMockGithub(), context: DEFAULT_CTX, core, cwd: fx.work, allowLocalRemote: true });
+  assert.equal(core.outputs['pull-request-operation'], 'none');
+  for (const secretKey of ['OPEN_PR_TOKEN', 'INPUT_GITHUB-TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) {
+    assert.equal(process.env[secretKey], undefined, `${secretKey} must be deleted from process.env`);
+  }
 });

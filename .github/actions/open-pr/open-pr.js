@@ -78,25 +78,59 @@ function parseLabels(raw) {
   return labels;
 }
 
-function resolveBody(rawBody, bodyFile, cwd) {
+function hasSymlinkComponent(realRoot, relPath) {
+  let cur = realRoot;
+  for (const part of relPath.split(path.sep)) {
+    if (!part || part === '.') continue;
+    cur = path.join(cur, part);
+    if (fs.lstatSync(cur).isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+function findContainedBodyPath(fullPath, allowedRoots) {
+  const stat = fs.lstatSync(fullPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) return null;
+  const realPath = fs.realpathSync(fullPath);
+  for (const root of allowedRoots) {
+    let realRoot;
+    try { realRoot = fs.realpathSync(root); } catch { continue; }
+    if (!realPath.startsWith(`${realRoot}${path.sep}`)) continue;
+    const resolvedRoot = path.resolve(root);
+    const base = fullPath.startsWith(`${resolvedRoot}${path.sep}`) ? resolvedRoot
+      : (fullPath.startsWith(`${realRoot}${path.sep}`) ? realRoot : null);
+    if (!base) continue;
+    const rel = path.relative(base, fullPath);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel) && !hasSymlinkComponent(realRoot, rel)) {
+      return realPath;
+    }
+  }
+  return null;
+}
+
+function resolveBody(rawBody, bodyFile, cwd, env) {
   if (rawBody && bodyFile) fail('body and body-file are mutually exclusive');
   if (!bodyFile) return rawBody;
   if (hasLineBreak(bodyFile)) fail('body-file must be a single line');
   if (bodyFile === '-') fail("body-file must not be '-'");
+  if (/(^|[\\/])\.\.([\\/]|$)/.test(bodyFile)) {
+    fail(`body-file must not contain '..' component: ${bodyFile}`);
+  }
+  const allowedRoots = env.RUNNER_TEMP ? [cwd, env.RUNNER_TEMP] : [cwd];
   const fullPath = path.resolve(cwd, bodyFile);
-  let stat;
+  let realPath;
   try {
-    stat = fs.lstatSync(fullPath);
+    realPath = findContainedBodyPath(fullPath, allowedRoots);
   } catch {
-    fail(`body-file must be a readable non-symlink regular file: ${bodyFile}`);
+    realPath = null;
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    fail(`body-file must be a readable non-symlink regular file: ${bodyFile}`);
+  if (!realPath) {
+    fail(`body-file must be a readable non-symlink regular file inside workspace or RUNNER_TEMP: ${bodyFile}`);
   }
   try {
-    return fs.readFileSync(fullPath, 'utf8');
+    return fs.readFileSync(realPath, 'utf8');
   } catch {
-    fail(`body-file must be a readable non-symlink regular file: ${bodyFile}`);
+    fail(`body-file must be a readable non-symlink regular file inside workspace or RUNNER_TEMP: ${bodyFile}`);
   }
 }
 
@@ -132,7 +166,7 @@ function parseInputs(env, token, cwd, nowSec) {
     addPaths: parseAddPaths(env.OPEN_PR_ADD_PATHS ?? ''),
     commitMessage,
     title,
-    body: resolveBody(env.OPEN_PR_BODY ?? '', env.OPEN_PR_BODY_FILE ?? '', cwd),
+    body: resolveBody(env.OPEN_PR_BODY ?? '', env.OPEN_PR_BODY_FILE ?? '', cwd, env),
     labels: parseLabels(env.OPEN_PR_LABELS ?? ''),
     draft: validateBool('draft', env.OPEN_PR_DRAFT ?? 'false'),
     deleteBranch: validateBool('delete-branch', env.OPEN_PR_DELETE_BRANCH ?? 'false'),
