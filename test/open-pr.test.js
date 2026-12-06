@@ -282,24 +282,26 @@ test('create PR via Octokit handles modified, binary, executable, symlink, delet
   const fx = makeRepo({ attached: true });
   t.after(fx.cleanup);
 
-  // Pre-stage an unrelated file in live .git/index and install hostile hooks/fsmonitor.
+  // Pre-stage an unrelated file in live .git/index and install hostile post-index-change hook + core.fsmonitor.
   fs.writeFileSync(path.join(fx.work, 'outside/tracked.txt'), 'pre-staged\n');
   git(fx.work, ['add', 'outside/tracked.txt']);
   const hookMarker = path.join(fx.root, 'hook-ran');
+  const fsmonMarker = path.join(fx.root, 'fsmon-ran');
   const hooksDir = path.join(fx.root, 'hostile-hooks');
   fs.mkdirSync(hooksDir);
-  fs.writeFileSync(path.join(hooksDir, 'pre-commit'), `#!/bin/sh\ntouch "${hookMarker}"\nexit 99\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(hooksDir, 'post-index-change'), `#!/bin/sh\ntouch "${hookMarker}"\nexit 99\n`, { mode: 0o755 });
+  const fsmon = path.join(fx.root, 'fsmon.sh');
+  fs.writeFileSync(fsmon, `#!/bin/sh\ntouch "${fsmonMarker}"\nexit 99\n`, { mode: 0o755 });
   git(fx.work, ['config', 'core.hooksPath', hooksDir]);
+  git(fx.work, ['config', 'core.fsmonitor', fsmon]);
 
-  // Create diverse working-tree changes under docs/: modify, delete, executable, symlink, binary, and typechange (file -> symlink).
+  // Create diverse working-tree changes under docs/: modify, delete, executable, symlink, binary.
   fs.writeFileSync(path.join(fx.work, 'docs/edit.txt'), 'v2\n');
   fs.unlinkSync(path.join(fx.work, 'docs/remove.txt'));
   fs.writeFileSync(path.join(fx.work, 'docs/run.sh'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
   fs.symlinkSync('edit.txt', path.join(fx.work, 'docs/link.txt'));
   const binBytes = Buffer.from([0x00, 0xff, 0x01, 0x89, 0x50, 0x4e, 0x47]);
   fs.writeFileSync(path.join(fx.work, 'docs/bin.dat'), binBytes);
-  // Also replace tracked outside/tracked.txt with a symlink? Keep outside/ untouched for index isolation,
-  // and verify typechange (T) on a tracked file inside docs/ in a separate assertion below.
 
   const github = makeMockGithub({
     refs: { 'heads/main': fx.c1 },
@@ -329,6 +331,7 @@ test('create PR via Octokit handles modified, binary, executable, symlink, delet
   assert.equal(core.warnings.length, 1);
   assert.match(core.warnings[0], /missing-dir/);
   assert.equal(fs.existsSync(hookMarker), false);
+  assert.equal(fs.existsSync(fsmonMarker), false);
   assert.equal(git(fx.work, ['symbolic-ref', '--short', 'HEAD']), 'main');
   assert.equal(git(fx.work, ['rev-parse', 'refs/heads/main']), fx.c1);
   assert.equal(git(fx.work, ['diff', '--cached', '--name-only']), 'outside/tracked.txt');
@@ -355,10 +358,14 @@ test('create PR via Octokit handles modified, binary, executable, symlink, delet
   assert.equal(github.calls.find(([c]) => c === 'git.createRef')[1].ref, 'refs/heads/auto/sync');
   assert.deepEqual(github.calls.find(([c]) => c === 'issues.addLabels')[1].labels, ['automated', 'sync']);
 
-  // Verify local git env never carries tokens and enforces protocol.allow=never.
+  // Verify local git env never carries tokens and enforces hooks/fsmonitor/protocol overrides.
   const gitEnv = buildLocalGitEnv({ ...BASE_ENV, GITHUB_TOKEN: 'secret', GH_TOKEN: 'secret' });
   assert.equal(gitEnv.GITHUB_TOKEN, undefined);
   assert.equal(gitEnv.GH_TOKEN, undefined);
+  assert.equal(gitEnv.GIT_CONFIG_KEY_0, 'core.hooksPath');
+  assert.equal(gitEnv.GIT_CONFIG_VALUE_0, '/dev/null');
+  assert.equal(gitEnv.GIT_CONFIG_KEY_1, 'core.fsmonitor');
+  assert.equal(gitEnv.GIT_CONFIG_VALUE_1, 'false');
   assert.equal(gitEnv.GIT_CONFIG_KEY_2, 'protocol.allow');
   assert.equal(gitEnv.GIT_CONFIG_VALUE_2, 'never');
 });
