@@ -1258,7 +1258,7 @@ These reusables exist to be composed by the workflows above; consumer repos don'
 
 ### `.github/actions/open-pr` — Commit, push, and open pull request
 
-First-party composite action that stages working-tree changes, commits on top of `HEAD` (including detached `HEAD`), pushes using ephemeral memory-only Git authentication (`gh auth git-credential`, compatible with `actions/checkout` `persist-credentials: false`), and idempotently opens, updates, or closes a pull request. All inputs are validated fail-closed before any `git` or `gh` mutation, and pushing directly to `base` is refused.
+First-party composite action (`github.com` only — non-`github.com` hosts fail closed) that stages working-tree changes into an isolated temporary index, builds a commit via Git plumbing without mutating local `HEAD`, local branches, or `.git/index`, pushes using ephemeral memory-only Git authentication (`gh auth git-credential`, compatible with `actions/checkout` `persist-credentials: false`), and idempotently opens, updates, or closes a pull request. All inputs are validated fail-closed before any `git` or `gh` mutation, and pushing directly to `base` is refused.
 
 **Minimal caller** (drop into a workflow job with `contents: write` and `pull-requests: write`):
 
@@ -1300,6 +1300,8 @@ jobs:
 > **Security note (two-job read/write split):** Whenever untrusted code, third-party build steps, or PR-controlled inputs run to produce the files for a pull request, do **not** run them in the same job as `.github/actions/open-pr`. Run the generation step in a `contents: read` job (no write tokens), upload only the generated output as a workflow artifact, and invoke `.github/actions/open-pr` from a separate `contents: write` / `pull-requests: write` job that downloads the artifact and executes no untrusted code.
 >
 > **Token notes:** Pull requests opened with `GITHUB_TOKEN` do not trigger `pull_request` workflows by GitHub design; pass a short-lived GitHub App token if CI checks must run on the created PR. Requested labels should already exist in the repository: `pull-requests: write` attaches existing labels, while auto-creating missing labels via the issues labels endpoint additionally depends on `issues: write` permissions.
+>
+> **Operational notes:** Only `github.com` repositories are supported (non-`github.com` `GH_HOST`, `GITHUB_SERVER_URL`, `GH_REPO`, or `origin` hosts fail closed). Local `HEAD`, local branches, and `.git/index` are never mutated. Fixed-branch workflows (`branch-suffix: ""`) should check out `base` and configure a workflow/job `concurrency:` group to avoid concurrent push races against the same branch.
 
 **Inputs:**
 
@@ -1309,14 +1311,14 @@ jobs:
 | `branch` | yes | — | Target head branch name for the PR (must differ from `base`, cannot start with `-` or `refs/`) |
 | `branch-suffix` | no | `""` | Optional suffix mode: `""` (fixed branch) or `"timestamp"` (appends `-<unix-epoch>`) |
 | `base` | no | `main` | Target base branch name |
-| `add-paths` | no | `""` | Newline-separated repo-relative paths to stage (empty stages the entire working tree; rejects whitespace-only input, `-*`, `/*`, `:*` pathspec magic, control characters, and `..` components) |
+| `add-paths` | no | `""` | Newline-separated repo-relative paths to stage (empty stages the entire working tree; entries matching neither working tree nor `HEAD` are skipped with a warning; rejects whitespace-only input, `-*`, `/*`, `:*` pathspec magic, control characters, and `..` components) |
 | `commit-message` | yes | — | Git commit message |
 | `title` | yes | — | Pull request title (single line) |
 | `body` | no | `""` | Pull request body text (mutually exclusive with `body-file`) |
 | `body-file` | no | `""` | Path to a readable non-symlink regular file containing the PR body (mutually exclusive with `body`) |
 | `labels` | no | `""` | Newline-separated label names to apply (rejects `-*` and control characters) |
 | `draft` | no | `"false"` | Open newly created PRs as drafts (`"true"` or `"false"`) |
-| `delete-branch` | no | `"false"` | When `"true"` and no changes remain vs `base` on a fixed branch (`branch-suffix == ""`), close any open PR for `head=branch, base=base` with `--delete-branch` |
+| `delete-branch` | no | `"false"` | When `"true"` and no changes remain vs `base` on a fixed branch (`branch-suffix == ""`), close any open PR for `head=branch, base=base` with `--delete-branch` only when local `HEAD` matches `origin/<base>` (otherwise skips close with a warning and emits `pull-request-operation=none`) |
 | `author-name` | no | `github-actions[bot]` | Git commit author and committer name |
 | `author-email` | no | `41898282+github-actions[bot]@users.noreply.github.com` | Git commit author and committer email |
 

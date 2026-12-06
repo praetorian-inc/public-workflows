@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
 # First-party composite action implementation for .github/actions/open-pr.
 #
-# Commits working-tree changes on top of HEAD (works on detached HEAD), pushes
-# to origin using ephemeral memory-only Git auth (compatible with
+# Stages working-tree changes into an isolated temporary index, creates a
+# commit via git plumbing without mutating HEAD, local branches, or .git/index,
+# pushes to origin using ephemeral memory-only Git auth (compatible with
 # actions/checkout persist-credentials: false), and idempotently opens,
-# updates, or closes a pull request via gh.
+# updates, or closes a pull request on github.com via gh.
 #
 # Fail-closed: all inputs and target repository identity are validated before
 # any git or gh mutation.
 # Compatible with both Bash 3.2 (macOS) and Bash 5+ (Ubuntu runners).
 set -euo pipefail
 
+# Isolate the auth token immediately in a non-exported shell variable so local
+# git operations, python3, and subprocesses never inherit ambient credentials.
+AUTH_TOKEN="${INPUT_TOKEN-}"
+unset INPUT_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+
 # Defaults apply only when a variable is unset (direct CLI/test invocations);
 # explicitly empty strings are preserved so fail-closed validation catches them.
-INPUT_TOKEN="${INPUT_TOKEN-}"
 INPUT_BRANCH="${INPUT_BRANCH-}"
 INPUT_BRANCH_SUFFIX="${INPUT_BRANCH_SUFFIX-}"
 INPUT_BASE="${INPUT_BASE-main}"
@@ -40,6 +45,10 @@ has_line_break() {
   esac
 }
 
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
 trim_spaces() {
   local s="$1"
   s="${s#"${s%%[! ]*}"}"
@@ -52,6 +61,36 @@ trim_whitespace() {
   s="${s#"${s%%[![:space:]]*}"}"
   s="${s%"${s##*[![:space:]]}"}"
   printf '%s' "$s"
+}
+
+# Safe wrappers: disable repo-controlled hooks/fsmonitor on every git call and
+# scope GH_TOKEN strictly to network git calls and gh invocations.
+git_safe() {
+  git \
+    -c core.hooksPath=/dev/null \
+    -c core.fsmonitor=false \
+    "$@"
+}
+
+git_net() {
+  GH_TOKEN="$AUTH_TOKEN" \
+  GH_PROMPT_DISABLED=1 \
+  GH_NO_UPDATE_NOTIFIER=1 \
+  GIT_TERMINAL_PROMPT=0 \
+  git_safe \
+    -c 'http.https://github.com/.extraheader=' \
+    -c 'credential.helper=' \
+    -c 'credential.helper=!gh auth git-credential' \
+    "$@"
+}
+
+gh_cmd() {
+  GH_TOKEN="$AUTH_TOKEN" \
+  GH_REPO="$REPO_SLUG" \
+  GH_PROMPT_DISABLED=1 \
+  GH_NO_UPDATE_NOTIFIER=1 \
+  GIT_TERMINAL_PROMPT=0 \
+  gh "$@"
 }
 
 validate_single_line_nonempty() {
@@ -74,7 +113,7 @@ validate_branch_name() {
     -*) die "${field} must not start with '-'" ;;
     refs/*) die "${field} must not start with 'refs/'" ;;
   esac
-  if ! git check-ref-format "refs/heads/${val}" >/dev/null 2>&1; then
+  if ! git_safe check-ref-format "refs/heads/${val}" >/dev/null 2>&1; then
     die "${field} is not a valid git branch name: ${val}"
   fi
 }
@@ -86,6 +125,199 @@ validate_bool() {
     true|false) return 0 ;;
     *) die "${field} must be 'true' or 'false'" ;;
   esac
+}
+
+validate_repo_segment() {
+  local seg="$1"
+  [[ -n "$seg" && "$seg" != "." && "$seg" != ".." ]] || return 1
+  case "$seg" in
+    *[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  return 0
+}
+
+set_owner_repo() {
+  local raw="$1"
+  local source="$2"
+  local owner=""
+  local repo=""
+  case "$raw" in
+    */*/*) die "invalid owner/repo from ${source}" ;;
+    */*)
+      owner="${raw%%/*}"
+      repo="${raw#*/}"
+      ;;
+    *)
+      die "invalid owner/repo from ${source}"
+      ;;
+  esac
+  if ! validate_repo_segment "$owner" || ! validate_repo_segment "$repo"; then
+    die "invalid owner/repo from ${source}"
+  fi
+  REPO_SLUG="${owner}/${repo}"
+  REPO_OWNER="$owner"
+}
+
+parse_origin_path() {
+  local path="$1"
+  path="${path#/}"
+  path="${path%/}"
+  if [[ "$path" == *.git ]]; then
+    path="${path%.git}"
+  fi
+  set_owner_repo "$path" "origin remote URL"
+}
+
+# Deterministically resolve github.com target repository (owner/repo) from
+# GH_REPO, origin remote URL, or GITHUB_REPOSITORY. Fails closed on any
+# non-github.com host or insecure remote scheme.
+resolve_repo_target() {
+  if [[ -n "${GH_HOST:-}" ]]; then
+    if has_line_break "$GH_HOST"; then
+      die "GH_HOST must be a single line"
+    fi
+    if [[ "$(to_lower "$GH_HOST")" != "github.com" ]]; then
+      die "unsupported GH_HOST '${GH_HOST}'; only github.com is supported"
+    fi
+    unset GH_HOST
+  fi
+
+  if [[ -n "${GITHUB_SERVER_URL:-}" ]]; then
+    if has_line_break "$GITHUB_SERVER_URL"; then
+      die "GITHUB_SERVER_URL must be a single line"
+    fi
+    if [[ "$(to_lower "${GITHUB_SERVER_URL%/}")" != "https://github.com" ]]; then
+      die "unsupported GITHUB_SERVER_URL '${GITHUB_SERVER_URL}'; only https://github.com is supported"
+    fi
+  fi
+
+  local gh_repo_val="${GH_REPO:-}"
+  unset GH_REPO
+  if [[ -n "$gh_repo_val" ]]; then
+    if has_line_break "$gh_repo_val"; then
+      die "GH_REPO must be a single line"
+    fi
+    case "$gh_repo_val" in
+      */*/*/*)
+        die "GH_REPO must be OWNER/REPO or github.com/OWNER/REPO"
+        ;;
+      */*/*)
+        local gh_host="${gh_repo_val%%/*}"
+        local gh_rest="${gh_repo_val#*/}"
+        if [[ "$(to_lower "$gh_host")" != "github.com" ]]; then
+          die "unsupported non-github.com host in GH_REPO: ${gh_host}"
+        fi
+        set_owner_repo "$gh_rest" "GH_REPO"
+        return 0
+        ;;
+      */*)
+        set_owner_repo "$gh_repo_val" "GH_REPO"
+        return 0
+        ;;
+      *)
+        die "GH_REPO must be OWNER/REPO or github.com/OWNER/REPO"
+        ;;
+    esac
+  fi
+
+  local origin_url=""
+  origin_url="$(git_safe remote get-url origin 2>/dev/null || true)"
+  if [[ -n "$origin_url" ]]; then
+    if has_line_break "$origin_url"; then
+      die "origin remote URL must be a single line"
+    fi
+    if [[ "$origin_url" == *://* ]]; then
+      local scheme=""
+      scheme="$(to_lower "${origin_url%%://*}")"
+      case "$scheme" in
+        https|ssh)
+          local rest="${origin_url#*://}"
+          case "$rest" in
+            */*) ;;
+            *) die "invalid origin remote URL: missing repository path" ;;
+          esac
+          local authority="${rest%%/*}"
+          local path="${rest#*/}"
+          local hostport="${authority##*@}"
+          local host="$hostport"
+          local port=""
+          if [[ "$hostport" == *:* ]]; then
+            host="${hostport%%:*}"
+            port="${hostport#*:}"
+            case "$port" in
+              ''|*[!0-9]*) die "invalid port in origin remote URL: ${port}" ;;
+            esac
+          fi
+          if [[ "$(to_lower "$host")" != "github.com" ]]; then
+            die "unsupported non-github.com origin host: ${host}"
+          fi
+          parse_origin_path "$path"
+          return 0
+          ;;
+        http|git)
+          die "unsupported origin URL scheme; use https://github.com/..."
+          ;;
+        file)
+          # Local bare-repo remote (e.g. unit tests); fall through to GITHUB_REPOSITORY.
+          ;;
+        *)
+          die "unsupported origin URL scheme; use https://github.com/..."
+          ;;
+      esac
+    elif [[ "$origin_url" == *:* ]]; then
+      local left="${origin_url%%:*}"
+      local right="${origin_url#*:}"
+      if [[ "$left" != */* ]]; then
+        case "$left" in
+          *@*)
+            local user="${left%%@*}"
+            local host="${left#*@}"
+            if [[ -z "$user" || "$host" == *@* ]]; then
+              die "invalid SCP-style origin remote URL"
+            fi
+            if [[ "$(to_lower "$host")" != "github.com" ]]; then
+              die "unsupported non-github.com origin host: ${host}"
+            fi
+            parse_origin_path "$right"
+            return 0
+            ;;
+        esac
+      fi
+    fi
+  fi
+
+  if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
+    if has_line_break "$GITHUB_REPOSITORY"; then
+      die "GITHUB_REPOSITORY must be a single line"
+    fi
+    set_owner_repo "$GITHUB_REPOSITORY" "GITHUB_REPOSITORY"
+    return 0
+  fi
+
+  die "could not resolve target repository from GH_REPO, origin remote, or GITHUB_REPOSITORY"
+}
+
+resolve_remote_head_oid() {
+  local ref="$1"
+  local remote_raw=""
+  local oid=""
+  remote_raw="$(git_net ls-remote --heads origin "refs/heads/${ref}")"
+  if [[ -n "$remote_raw" ]]; then
+    oid="$(printf '%s\n' "$remote_raw" | awk -v ref="refs/heads/${ref}" '$2 == ref { print $1 }')"
+  fi
+  if [[ -z "$oid" ]]; then
+    return 0
+  fi
+  if has_line_break "$oid"; then
+    die "unexpected multiple ls-remote matches for refs/heads/${ref}"
+  fi
+  case "$oid" in
+    ''|*[!0-9a-fA-F]*) die "unexpected ls-remote OID for refs/heads/${ref}" ;;
+  esac
+  if (( ${#oid} != 40 && ${#oid} != 64 )); then
+    die "unexpected ls-remote OID length for refs/heads/${ref}"
+  fi
+  printf '%s' "$oid"
 }
 
 emit_output_kv() {
@@ -111,139 +343,6 @@ emit_outputs() {
   fi
 }
 
-# Ephemeral, memory-only Git auth: clears any persisted extraheader/helper and
-# delegates solely to gh auth git-credential using GH_TOKEN from env.
-git_net() {
-  git \
-    -c 'http.https://github.com/.extraheader=' \
-    -c 'credential.helper=' \
-    -c 'credential.helper=!gh auth git-credential' \
-    "$@"
-}
-
-# Deterministically resolve target repository (owner/repo) from GH_REPO, origin
-# remote URL, or GITHUB_REPOSITORY, and export GH_REPO so all gh commands target
-# origin unambiguously even when additional remotes (e.g., upstream) exist.
-resolve_repo_target() {
-  local origin_url=""
-  origin_url="$(git remote get-url origin 2>/dev/null || true)"
-  local resolved=""
-  resolved="$(
-    GH_REPO_ENV="${GH_REPO:-}" \
-    ORIGIN_URL="$origin_url" \
-    GITHUB_REPOSITORY_ENV="${GITHUB_REPOSITORY:-}" \
-    python3 -I - <<'PY'
-import os
-import re
-from urllib.parse import urlsplit
-
-SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-HOST_RE = re.compile(r"^[A-Za-z0-9.-]+$")
-SCP_RE = re.compile(r"^[^/:@]+@([A-Za-z0-9.-]+):(.+)$")
-
-
-def valid_seg(value):
-    return bool(SEG_RE.match(value)) and value not in (".", "..")
-
-
-def valid_host(value):
-    return bool(HOST_RE.match(value)) and value not in (".", "..")
-
-
-def validate_owner_repo(owner, repo, source):
-    if not valid_seg(owner) or not valid_seg(repo):
-        raise SystemExit(f"invalid owner/repo from {source}")
-    return owner, repo
-
-
-def parse_gh_repo(value):
-    if "\n" in value or "\r" in value:
-        raise SystemExit("GH_REPO must be a single line")
-    parts = value.split("/")
-    if len(parts) == 2:
-        owner, repo = validate_owner_repo(parts[0], parts[1], "GH_REPO")
-        return f"{owner}/{repo}", owner, f"{owner}/{repo}"
-    if len(parts) == 3:
-        host, owner, repo = parts
-        if not valid_host(host):
-            raise SystemExit("invalid host in GH_REPO")
-        owner, repo = validate_owner_repo(owner, repo, "GH_REPO")
-        return f"{owner}/{repo}", owner, f"{host}/{owner}/{repo}"
-    raise SystemExit("GH_REPO must be [HOST/]OWNER/REPO")
-
-
-def parse_remote_path(path, host):
-    cleaned = path.lstrip("/")
-    if cleaned.endswith("/"):
-        cleaned = cleaned[:-1]
-    if cleaned.endswith(".git"):
-        cleaned = cleaned[:-4]
-    parts = cleaned.split("/")
-    if len(parts) != 2:
-        raise SystemExit("origin remote URL path must be owner/repo")
-    owner, repo = validate_owner_repo(parts[0], parts[1], "origin remote URL")
-    if not valid_host(host):
-        raise SystemExit("invalid host in origin remote URL")
-    slug = f"{owner}/{repo}"
-    gh_repo = slug if host.lower() == "github.com" else f"{host}/{slug}"
-    return slug, owner, gh_repo
-
-
-def parse_origin_url(url):
-    if not url:
-        return None
-    if "\n" in url or "\r" in url:
-        raise SystemExit("origin remote URL must be a single line")
-    if url.startswith(("https://", "http://", "ssh://")):
-        parsed = urlsplit(url)
-        host = parsed.hostname or ""
-        if not host:
-            raise SystemExit("origin remote URL missing host")
-        return parse_remote_path(parsed.path, host)
-    match = SCP_RE.match(url)
-    if match:
-        return parse_remote_path(match.group(2), match.group(1))
-    return None
-
-
-gh_repo_env = os.environ.get("GH_REPO_ENV", "")
-origin_url = os.environ.get("ORIGIN_URL", "")
-github_repo_env = os.environ.get("GITHUB_REPOSITORY_ENV", "")
-
-if gh_repo_env:
-    slug, owner, gh_repo = parse_gh_repo(gh_repo_env)
-else:
-    parsed_origin = parse_origin_url(origin_url)
-    if parsed_origin is not None:
-        slug, owner, gh_repo = parsed_origin
-    elif github_repo_env:
-        if "\n" in github_repo_env or "\r" in github_repo_env:
-            raise SystemExit("GITHUB_REPOSITORY must be a single line")
-        parts = github_repo_env.split("/")
-        if len(parts) != 2:
-            raise SystemExit("GITHUB_REPOSITORY must be owner/repo")
-        owner, repo = validate_owner_repo(parts[0], parts[1], "GITHUB_REPOSITORY")
-        slug = f"{owner}/{repo}"
-        gh_repo = slug
-    else:
-        raise SystemExit(
-            "could not resolve target repository from GH_REPO, origin remote, or GITHUB_REPOSITORY"
-        )
-
-print(slug)
-print(owner)
-print(gh_repo)
-PY
-  )"
-
-  local rest=""
-  REPO_SLUG="${resolved%%$'\n'*}"
-  rest="${resolved#*$'\n'}"
-  REPO_OWNER="${rest%%$'\n'*}"
-  GH_REPO="${rest#*$'\n'}"
-  export GH_REPO
-}
-
 # Query open same-repo PR via REST pulls endpoint using server-side
 # head="${REPO_OWNER}:${BRANCH}" filtering so fork PRs cannot crowd out results.
 find_open_pr() {
@@ -253,7 +352,7 @@ find_open_pr() {
   OPEN_PR_URL=""
   rm -f -- "$TMPDIR_RUN/open-pr.json"
 
-  raw_json="$(gh api --method GET "repos/${REPO_SLUG}/pulls" \
+  raw_json="$(gh_cmd api --method GET "repos/${REPO_SLUG}/pulls" \
     -f state=open \
     -f base="$BASE" \
     -f head="${REPO_OWNER}:${BRANCH}" \
@@ -375,15 +474,15 @@ labels = list(dict.fromkeys(sys.argv[2:]))
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump({"labels": labels}, fh)
 PY
-  gh api --method POST "repos/${REPO_SLUG}/issues/${pr_num}/labels" --input "$TMPDIR_RUN/labels.json" >/dev/null
+  gh_cmd api --method POST "repos/${REPO_SLUG}/issues/${pr_num}/labels" --input "$TMPDIR_RUN/labels.json" >/dev/null
 }
 
 # ---------------------------------------------------------------------------
 # Phase 1: Fail-closed input validation (before any git or gh mutation)
 # ---------------------------------------------------------------------------
 
-[[ -n "$INPUT_TOKEN" ]] || die "token must not be empty"
-if has_line_break "$INPUT_TOKEN"; then
+[[ -n "$AUTH_TOKEN" ]] || die "token must not be empty"
+if has_line_break "$AUTH_TOKEN"; then
   die "token must be a single line"
 fi
 
@@ -470,13 +569,8 @@ REPO_OWNER=""
 resolve_repo_target
 
 # ---------------------------------------------------------------------------
-# Phase 2: Ephemeral auth & temp workspace
+# Phase 2: Temp workspace
 # ---------------------------------------------------------------------------
-
-export GH_TOKEN="$INPUT_TOKEN"
-export GH_PROMPT_DISABLED=1
-export GH_NO_UPDATE_NOTIFIER=1
-export GIT_TERMINAL_PROMPT=0
 
 umask 077
 TMPDIR_RUN="$(mktemp -d "${TMPDIR:-/tmp}/open-pr.XXXXXX")"
@@ -485,27 +579,54 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # ---------------------------------------------------------------------------
-# Phase 3: Stage changes & no-op / close-stale-PR check
+# Phase 3: Stage into isolated index & no-op / close-stale-PR check
 # ---------------------------------------------------------------------------
 
+BASE_HEAD_OID="$(git_safe rev-parse --verify HEAD)" || die "could not resolve HEAD commit"
+TMP_INDEX="$TMPDIR_RUN/index"
+GIT_INDEX_FILE="$TMP_INDEX" git_safe read-tree "$BASE_HEAD_OID"
+
 if (( ${#PATHS[@]} > 0 )); then
-  git add -A -- "${PATHS[@]}"
+  STAGE_PATHS=()
+  for p in "${PATHS[@]}"; do
+    if [[ -e "$p" || -L "$p" ]]; then
+      STAGE_PATHS+=("$p")
+    else
+      ls_matches="$(GIT_INDEX_FILE="$TMP_INDEX" git_safe ls-files --cached --others -- "$p")"
+      if [[ -n "$ls_matches" ]]; then
+        STAGE_PATHS+=("$p")
+      else
+        printf 'open-pr: warning: add-paths entry matched no files in working tree or HEAD, skipping: %s\n' "$p" >&2
+      fi
+    fi
+  done
+  if (( ${#STAGE_PATHS[@]} > 0 )); then
+    GIT_INDEX_FILE="$TMP_INDEX" git_safe add -A -- "${STAGE_PATHS[@]}"
+  fi
 else
-  git add -A
+  GIT_INDEX_FILE="$TMP_INDEX" git_safe add -A
 fi
 
 staged_diff_rc=0
-git diff --cached --quiet || staged_diff_rc=$?
+GIT_INDEX_FILE="$TMP_INDEX" git_safe diff-index --cached --quiet "$BASE_HEAD_OID" || staged_diff_rc=$?
 if (( staged_diff_rc > 1 )); then
-  die "git diff --cached failed (exit ${staged_diff_rc})"
+  die "git diff-index --cached failed (exit ${staged_diff_rc})"
 fi
 
 if (( staged_diff_rc == 0 )); then
   if [[ "$INPUT_DELETE_BRANCH" == "true" && -z "$INPUT_BRANCH_SUFFIX" ]]; then
     find_open_pr
     if [[ -n "$OPEN_PR_NUM" ]]; then
-      gh pr close "$OPEN_PR_NUM" --delete-branch \
-        --comment "Closing automatically because the branch no longer differs from ${BASE}."
+      BASE_REMOTE_OID="$(resolve_remote_head_oid "$BASE")"
+      [[ -n "$BASE_REMOTE_OID" ]] || die "base branch refs/heads/${BASE} not found on origin"
+      if [[ "$BASE_HEAD_OID" != "$BASE_REMOTE_OID" ]]; then
+        printf 'open-pr: warning: skipping delete-branch close for PR #%s: HEAD (%s) does not match origin/%s (%s)\n' \
+          "$OPEN_PR_NUM" "$BASE_HEAD_OID" "$BASE" "$BASE_REMOTE_OID" >&2
+        emit_outputs "none" "$OPEN_PR_NUM" "$OPEN_PR_URL" "$BRANCH"
+        exit 0
+      fi
+      gh_cmd pr close "$OPEN_PR_NUM" --delete-branch \
+        --comment "Closing automatically because no changes remain relative to ${BASE}."
       emit_outputs "closed" "$OPEN_PR_NUM" "$OPEN_PR_URL" "$BRANCH"
       exit 0
     fi
@@ -515,16 +636,19 @@ if (( staged_diff_rc == 0 )); then
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 4: Local commit (works on detached HEAD)
+# Phase 4: Plumbing commit (never mutates HEAD, local branches, or .git/index)
 # ---------------------------------------------------------------------------
 
+TREE_OID="$(GIT_INDEX_FILE="$TMP_INDEX" git_safe write-tree)"
 printf '%s\n' "$INPUT_COMMIT_MESSAGE" > "$TMPDIR_RUN/commit-msg.txt"
-unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
-git \
-  -c "user.name=$INPUT_AUTHOR_NAME" \
-  -c "user.email=$INPUT_AUTHOR_EMAIL" \
-  -c commit.gpgsign=false \
-  commit -F "$TMPDIR_RUN/commit-msg.txt"
+COMMIT_OID="$(
+  GIT_AUTHOR_NAME="$INPUT_AUTHOR_NAME" \
+  GIT_AUTHOR_EMAIL="$INPUT_AUTHOR_EMAIL" \
+  GIT_COMMITTER_NAME="$INPUT_AUTHOR_NAME" \
+  GIT_COMMITTER_EMAIL="$INPUT_AUTHOR_EMAIL" \
+  git_safe -c commit.gpgsign=false \
+    commit-tree "$TREE_OID" -p "$BASE_HEAD_OID" -F "$TMPDIR_RUN/commit-msg.txt"
+)"
 
 # ---------------------------------------------------------------------------
 # Phase 5: Remote branch check & idempotent push
@@ -535,24 +659,11 @@ OPEN_PR_URL=""
 find_open_pr
 
 REMOTE_EXISTS=false
-REMOTE_OID=""
-REMOTE_RAW="$(git_net ls-remote --heads origin "refs/heads/$BRANCH")"
-if [[ -n "$REMOTE_RAW" ]]; then
-  REMOTE_OID="$(printf '%s\n' "$REMOTE_RAW" | awk -v ref="refs/heads/${BRANCH}" '$2 == ref { print $1 }')"
-fi
+REMOTE_OID="$(resolve_remote_head_oid "$BRANCH")"
 if [[ -n "$REMOTE_OID" ]]; then
-  if has_line_break "$REMOTE_OID"; then
-    die "unexpected multiple ls-remote matches for refs/heads/${BRANCH}"
-  fi
   REMOTE_EXISTS=true
-  case "$REMOTE_OID" in
-    ''|*[!0-9a-fA-F]*) die "unexpected ls-remote OID for refs/heads/${BRANCH}" ;;
-  esac
-  if (( ${#REMOTE_OID} != 40 && ${#REMOTE_OID} != 64 )); then
-    die "unexpected ls-remote OID length for refs/heads/${BRANCH}"
-  fi
   git_net fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
-  fetched_oid="$(git rev-parse FETCH_HEAD)"
+  fetched_oid="$(git_safe rev-parse FETCH_HEAD)"
   if [[ "$fetched_oid" != "$REMOTE_OID" ]]; then
     die "remote branch refs/heads/${BRANCH} moved concurrently during fetch (expected ${REMOTE_OID}, fetched ${fetched_oid})"
   fi
@@ -562,14 +673,14 @@ NEED_PUSH=true
 if [[ "$REMOTE_EXISTS" == "true" && -n "$OPEN_PR_NUM" ]]; then
   if (( ${#PATHS[@]} > 0 )); then
     remote_diff_rc=0
-    git diff --quiet "$REMOTE_OID" HEAD -- "${PATHS[@]}" || remote_diff_rc=$?
+    git_safe diff-tree --quiet -r "$REMOTE_OID" "$COMMIT_OID" -- "${PATHS[@]}" || remote_diff_rc=$?
     if (( remote_diff_rc == 0 )); then
       NEED_PUSH=false
     elif (( remote_diff_rc > 1 )); then
-      die "git diff against remote branch failed (exit ${remote_diff_rc})"
+      die "git diff-tree against remote branch failed (exit ${remote_diff_rc})"
     fi
   else
-    if [[ "$(git rev-parse "${REMOTE_OID}^{tree}")" == "$(git rev-parse 'HEAD^{tree}')" ]]; then
+    if [[ "$(git_safe rev-parse "${REMOTE_OID}^{tree}")" == "$TREE_OID" ]]; then
       NEED_PUSH=false
     fi
   fi
@@ -577,9 +688,9 @@ fi
 
 if [[ "$NEED_PUSH" == "true" ]]; then
   if [[ "$REMOTE_EXISTS" == "true" ]]; then
-    git_net push --force-with-lease="refs/heads/$BRANCH:$REMOTE_OID" origin "HEAD:refs/heads/$BRANCH"
+    git_net push --no-verify --force-with-lease="refs/heads/$BRANCH:$REMOTE_OID" origin "${COMMIT_OID}:refs/heads/$BRANCH"
   else
-    git_net push origin "HEAD:refs/heads/$BRANCH"
+    git_net push --no-verify origin "${COMMIT_OID}:refs/heads/$BRANCH"
   fi
 fi
 
@@ -606,7 +717,7 @@ if [[ -z "$OPEN_PR_NUM" ]]; then
     create_args+=(--draft)
   fi
 
-  create_out="$(gh "${create_args[@]}")"
+  create_out="$(gh_cmd "${create_args[@]}")"
   PR_URL="$(printf '%s\n' "$create_out" | awk '
     NF { line = $0 }
     END {
@@ -631,7 +742,7 @@ if [[ -z "$OPEN_PR_NUM" ]]; then
   fi
   case "$tail_seg" in
     ''|*[!0-9]*)
-      PR_NUM="$(gh pr view --json number --jq '.number' -- "$PR_URL")"
+      PR_NUM="$(gh_cmd pr view --json number --jq '.number' -- "$PR_URL")"
       PR_NUM="${PR_NUM%$'\r'}"
       ;;
     *)
@@ -696,7 +807,7 @@ META_CHANGED="${diff_out%%$'\n'*}"
 LABELS_MISSING="${diff_out#*$'\n'}"
 
 if [[ "$META_CHANGED" == "true" ]]; then
-  gh pr edit "$OPEN_PR_NUM" --title "$INPUT_TITLE" --body-file "$BODY_PATH"
+  gh_cmd pr edit "$OPEN_PR_NUM" --title "$INPUT_TITLE" --body-file "$BODY_PATH"
 fi
 
 if [[ "$LABELS_MISSING" == "true" ]]; then

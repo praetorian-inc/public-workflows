@@ -108,10 +108,11 @@ mkdir -p "$log_dir"
 
 jq -nc \
   --arg token "${GH_TOKEN-}" \
+  --arg input_token "${INPUT_TOKEN-}" \
   --arg repo "${GH_REPO-}" \
   --arg prompt "${GIT_TERMINAL_PROMPT-}" \
   --args \
-  '{argv: $ARGS.positional, gh_token: $token, gh_repo: $repo, git_terminal_prompt: $prompt}' \
+  '{argv: $ARGS.positional, gh_token: $token, input_token: $input_token, gh_repo: $repo, git_terminal_prompt: $prompt}' \
   -- "$@" >> "$log_dir/calls.jsonl"
 
 cmd="${1:-}"
@@ -297,7 +298,13 @@ for arg in "$@"; do
 done
 
 if [ -n "${GIT_ARGS_LOG:-}" ]; then
-  jq -nc --arg sub "$subcmd" --args '{subcmd: $sub, argv: $ARGS.positional}' -- "$@" >> "$GIT_ARGS_LOG"
+  jq -nc \
+    --arg sub "$subcmd" \
+    --arg input_token "${INPUT_TOKEN-}" \
+    --arg gh_token "${GH_TOKEN-}" \
+    --args \
+    '{subcmd: $sub, argv: $ARGS.positional, input_token: $input_token, gh_token: $gh_token}' \
+    -- "$@" >> "$GIT_ARGS_LOG"
 fi
 
 rc=0
@@ -400,7 +407,8 @@ run_open_pr() {
   RUN_RC=0
   (
     cd "$REPO" || exit 99
-    unset GH_REPO GITHUB_REPOSITORY GITHUB_OUTPUT \
+    unset GH_REPO GH_HOST GITHUB_SERVER_URL GITHUB_REPOSITORY GITHUB_OUTPUT \
+      GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN \
       INPUT_TOKEN INPUT_BRANCH INPUT_BRANCH_SUFFIX INPUT_BASE \
       INPUT_ADD_PATHS INPUT_COMMIT_MESSAGE INPUT_TITLE INPUT_BODY \
       INPUT_BODY_FILE INPUT_LABELS INPUT_DRAFT INPUT_DELETE_BRANCH \
@@ -664,6 +672,7 @@ close_calls = [r["argv"] for r in records if r["argv"][:2] == ["pr", "close"]]
 assert len(close_calls) == 1, close_calls
 argv = close_calls[0]
 assert "42" in argv and "--delete-branch" in argv, argv
+assert "--comment" in argv and argv[argv.index("--comment") + 1] == "Closing automatically because no changes remain relative to main.", argv
 PY
 then
   close_argv_ok=1
@@ -675,7 +684,7 @@ if [ "$RUN_RC" -eq 0 ] \
   && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/42" ] \
   && [ "$(read_out "$OUT_FILE" branch)" = "auto/update" ] \
   && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ]; then
-  ok "clean tree + delete-branch=true closes same-repo open PR with --delete-branch"
+  ok "clean tree + delete-branch=true closes same-repo open PR with --delete-branch and expected comment"
 else
   bad "delete-branch close same-repo PR" "rc=$RUN_RC close_ok=$close_argv_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
@@ -708,6 +717,43 @@ if [ "$RUN_RC" -eq 0 ] \
   ok "clean tree + delete-branch=true + branch-suffix=timestamp skips close"
 else
   bad "delete-branch timestamp skip" "rc=$RUN_RC gh=$(gh_call_count "$GHLOG" "") branch='$ts_branch' stderr=$(cat "$T/stderr")"
+fi
+
+# 3e (F2). Clean tree + delete-branch=true + open PR #42 + HEAD != origin/main -> skips close with warning
+new_case detached
+adv_only="$T/adv-f2"
+git_isolated clone -q "file://$ORIGIN" "$adv_only" 2>/dev/null
+printf 'remote-main-moved\n' > "$adv_only/outside/tracked.txt"
+git_isolated -C "$adv_only" add -A
+git_isolated -C "$adv_only" \
+  -c user.name="Main Author" \
+  -c user.email="main@example.com" \
+  -c commit.gpgsign=false \
+  commit -q -m "advance origin main without updating repo"
+git_isolated -C "$adv_only" push -q origin main
+printf '[%s]\n' "$(pr_json 42 "auto/update" "main" "Stale PR" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_DELETE_BRANCH="true"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+  && grep -F -q "skipping delete-branch close for PR #42" "$T/stderr" \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "42" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/42" ]; then
+  ok "F2: clean tree + delete-branch=true skips close when HEAD != origin/main and preserves PR outputs"
+else
+  bad "F2 delete-branch HEAD != origin/main" "rc=$RUN_RC close=$(gh_call_count "$GHLOG" "pr close") op=$(read_out "$OUT_FILE" pull-request-operation) num=$(read_out "$OUT_FILE" pull-request-number) url=$(read_out "$OUT_FILE" pull-request-url) stderr=$(cat "$T/stderr")"
+fi
+
+# 3f (F2). Clean tree + delete-branch=true + open PR #42 + base absent on origin -> fails closed
+new_case detached
+printf '[%s]\n' "$(pr_json 42 "auto/update" "missing-base" "Stale PR" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_DELETE_BRANCH="true" INPUT_BASE="missing-base"
+if [ "$RUN_RC" -ne 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "F2: clean tree + delete-branch=true fails closed when base branch is absent on origin"
+else
+  bad "F2 delete-branch missing base" "rc=$RUN_RC close=$(gh_call_count "$GHLOG" "pr close") out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
 fi
 
 # ===========================================================================
@@ -973,6 +1019,81 @@ if [ "$RUN_RC" -eq 0 ] \
   ok "changes exclusively outside add-paths produce no-op"
 else
   bad "out-of-scope no-op" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 5d (F5). add-paths absent on disk and in HEAD -> exits 0, operation=none, stderr warning
+new_case detached
+run_open_pr INPUT_BRANCH="auto/f5-missing" INPUT_ADD_PATHS="generated/"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && grep -F -q "skipping: generated/" "$T/stderr" \
+  && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f5-missing >/dev/null 2>&1 \
+  && [ "$(gh_call_count "$GHLOG" "")" = "0" ]; then
+  ok "F5: missing add-paths (absent on disk and HEAD) warns and exits 0 with operation=none"
+else
+  bad "F5 missing add-paths" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 5e (F5). add-paths absent everywhere + delete-branch=true + open PR + HEAD == origin/main -> closes PR
+new_case detached
+printf '[%s]\n' "$(pr_json 42 "auto/f5-close" "main" "Stale generated PR" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_BRANCH="auto/f5-close" INPUT_ADD_PATHS="generated/" INPUT_DELETE_BRANCH="true"
+if [ "$RUN_RC" -eq 0 ] \
+  && grep -F -q "skipping: generated/" "$T/stderr" \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "1" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "42" ]; then
+  ok "F5: missing add-paths + delete-branch=true + HEAD == origin/main closes open PR"
+else
+  bad "F5 missing add-paths delete-branch close" "rc=$RUN_RC close=$(gh_call_count "$GHLOG" "pr close") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 5f (F5). Mixed add-paths (one absent, one modified) -> warns on absent, commits modified, creates PR
+new_case detached
+printf 'mixed-f5-edit\n' > "$REPO/docs/edit.txt"
+run_open_pr INPUT_BRANCH="auto/f5-mixed" INPUT_ADD_PATHS=$'generated/\ndocs/edit.txt'
+mixed_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f5-mixed 2>/dev/null || true)"
+if [ "$RUN_RC" -eq 0 ] \
+  && grep -F -q "skipping: generated/" "$T/stderr" \
+  && [ -n "$mixed_oid" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${mixed_oid}:docs/edit.txt" 2>/dev/null || true)" = "mixed-f5-edit" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "1" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "F5: mixed add-paths warns on absent entry and commits/pushes valid entry"
+else
+  bad "F5 mixed add-paths" "rc=$RUN_RC oid=$mixed_oid op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 5g (F5). Tracked directory completely deleted from disk + add-paths: docs/ -> stages all deletions
+new_case detached
+rm -rf -- "$REPO/docs"
+run_open_pr INPUT_BRANCH="auto/f5-del-dir" INPUT_ADD_PATHS="docs/"
+del_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f5-del-dir 2>/dev/null || true)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ -n "$del_oid" ] \
+  && ! git_isolated --git-dir="$ORIGIN" cat-file -e "${del_oid}:docs/keep.txt" 2>/dev/null \
+  && ! git_isolated --git-dir="$ORIGIN" cat-file -e "${del_oid}:docs/edit.txt" 2>/dev/null \
+  && ! git_isolated --git-dir="$ORIGIN" cat-file -e "${del_oid}:docs/remove.txt" 2>/dev/null \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${del_oid}:outside/tracked.txt" 2>/dev/null || true)" = "outside-v1" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "1" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "F5: completely deleted tracked directory under add-paths stages all deletions and creates PR"
+else
+  bad "F5 deleted tracked dir" "rc=$RUN_RC oid=$del_oid op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 5h (F5). Explicitly .gitignored path in add-paths -> fails loudly non-zero (never silently skipped)
+new_case detached
+advance_origin_main ".gitignore" $'ignored/\n' "add gitignore" >/dev/null
+mkdir -p "$REPO/ignored"
+printf 'ignored-payload\n' > "$REPO/ignored/x.txt"
+run_open_pr INPUT_BRANCH="auto/f5-ignored" INPUT_ADD_PATHS="ignored/x.txt"
+if [ "$RUN_RC" -ne 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "F5: explicitly .gitignored add-paths entry fails non-zero instead of silently skipping"
+else
+  bad "F5 ignored add-paths" "rc=$RUN_RC gh=$(gh_call_count "$GHLOG" "") out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
 fi
 
 # ===========================================================================
@@ -1430,9 +1551,9 @@ else
 fi
 
 # ===========================================================================
-# 8. Repository target resolution (O1)
+# 8. Repository target resolution (O1 / F1: github.com-only fail-closed)
 # ===========================================================================
-section "8. Repository target resolution (O1: GH_REPO, origin URLs + upstream, GITHUB_REPOSITORY, fail-closed)"
+section "8. Repository target resolution (O1/F1: github.com-only GH_REPO, origin URLs + upstream, GITHUB_REPOSITORY, fail-closed)"
 
 # Exercise resolve_repo_target via clean tree + delete-branch=true (hits pulls API without git network).
 assert_repo_resolved() {
@@ -1468,26 +1589,26 @@ PY
     resolved_ok=1
   fi
   if [ "$RUN_RC" -eq 0 ] && [ "$resolved_ok" -eq 1 ]; then
-    ok "O1: resolves ${label} -> slug=${want_slug}, GH_REPO=${want_gh_repo}"
+    ok "O1/F1: resolves ${label} -> slug=${want_slug}, GH_REPO=${want_gh_repo}"
   else
-    bad "O1 resolve (${label})" "rc=$RUN_RC resolved_ok=$resolved_ok stderr=$(cat "$T/stderr")"
+    bad "O1/F1 resolve (${label})" "rc=$RUN_RC resolved_ok=$resolved_ok stderr=$(cat "$T/stderr")"
   fi
 }
 
 assert_repo_resolved "GH_REPO owner/repo" "https://github.com/ignored/origin.git" yes \
   "custom-org/custom-repo" "custom-org" "custom-org/custom-repo" \
   GH_REPO="custom-org/custom-repo" GITHUB_REPOSITORY="ignored/env"
-assert_repo_resolved "GH_REPO host/owner/repo" "https://github.com/ignored/origin.git" yes \
-  "ent-org/ent-repo" "ent-org" "ghe.example.com/ent-org/ent-repo" \
-  GH_REPO="ghe.example.com/ent-org/ent-repo" GITHUB_REPOSITORY=""
+assert_repo_resolved "GH_REPO github.com/owner/repo normalized to owner/repo" "https://github.com/ignored/origin.git" yes \
+  "custom-org/custom-repo" "custom-org" "custom-org/custom-repo" \
+  GH_REPO="github.com/custom-org/custom-repo" GITHUB_REPOSITORY=""
 assert_repo_resolved "origin https:// URL with upstream remote" "https://github.com/https-org/https-repo.git" yes \
   "https-org/https-repo" "https-org" "https-org/https-repo" \
   GITHUB_REPOSITORY=""
 assert_repo_resolved "origin git@ SCP URL with upstream remote" "git@github.com:scp-org/scp-repo.git" yes \
   "scp-org/scp-repo" "scp-org" "scp-org/scp-repo" \
   GITHUB_REPOSITORY=""
-assert_repo_resolved "origin ssh:// URL with port and upstream remote" "ssh://git@ghe.example.com:2222/ssh-org/ssh-repo.git" yes \
-  "ssh-org/ssh-repo" "ssh-org" "ghe.example.com/ssh-org/ssh-repo" \
+assert_repo_resolved "origin ssh://git@github.com:22 URL with upstream remote" "ssh://git@github.com:22/ssh-org/ssh-repo.git" yes \
+  "ssh-org/ssh-repo" "ssh-org" "ssh-org/ssh-repo" \
   GITHUB_REPOSITORY=""
 assert_repo_resolved "GITHUB_REPOSITORY fallback (file:// origin)" "" no \
   "fallback-org/fallback-repo" "fallback-org" "fallback-org/fallback-repo" \
@@ -1510,9 +1631,9 @@ assert_repo_resolution_fails() {
     && [ "$head_before" = "$head_after" ] \
     && [ "$(gh_call_count "$GHLOG" "")" = "0" ] \
     && [ ! -s "$OUT_FILE" ]; then
-    ok "O1: fails closed when ${label}"
+    ok "O1/F1: fails closed when ${label}"
   else
-    bad "O1 fail-closed (${label})" "rc=$RUN_RC gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
+    bad "O1/F1 fail-closed (${label})" "rc=$RUN_RC gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
   fi
 }
 
@@ -1520,6 +1641,14 @@ assert_repo_resolution_fails "no GH_REPO, file:// origin, and empty GITHUB_REPOS
 assert_repo_resolution_fails "invalid GH_REPO" "" GH_REPO="not-a-valid-slug"
 assert_repo_resolution_fails "invalid GITHUB_REPOSITORY" "" GITHUB_REPOSITORY="../evil"
 assert_repo_resolution_fails "malformed origin https:// URL" "https://github.com/only-one-segment" GITHUB_REPOSITORY=""
+assert_repo_resolution_fails "non-github.com GH_REPO (ghe.example.com)" "" GH_REPO="ghe.example.com/ent-org/ent-repo"
+assert_repo_resolution_fails "non-github.com origin https:// (even with GITHUB_REPOSITORY set)" "https://ghe.example.com/org/repo.git" GITHUB_REPOSITORY="example/repo"
+assert_repo_resolution_fails "non-github.com origin ssh://" "ssh://git@ghe.example.com:2222/org/repo.git" GITHUB_REPOSITORY="example/repo"
+assert_repo_resolution_fails "non-github.com origin git@ SCP" "git@ghe.example.com:org/repo.git" GITHUB_REPOSITORY="example/repo"
+assert_repo_resolution_fails "insecure origin http://github.com" "http://github.com/org/repo.git" GITHUB_REPOSITORY="example/repo"
+assert_repo_resolution_fails "insecure origin git://github.com" "git://github.com/org/repo.git" GITHUB_REPOSITORY="example/repo"
+assert_repo_resolution_fails "non-github.com GH_HOST" "" GH_HOST="ghe.example.com"
+assert_repo_resolution_fails "non-github.com GITHUB_SERVER_URL" "" GITHUB_SERVER_URL="https://ghe.example.com"
 
 # ===========================================================================
 # 9. Error-injection coverage (V4), invalid gh pr create output (O3), and SIGTERM cleanup (O2)
@@ -1621,6 +1750,235 @@ if [ "$RUN_RC" -eq 143 ] \
   ok "O2: SIGTERM cleans up TMPDIR_RUN (${seen_tmpdir##*/}) and exits 143"
 else
   bad "O2 SIGTERM cleanup" "rc=$RUN_RC seen='$seen_tmpdir' exists=$([ -n "$seen_tmpdir" ] && [ -e "$seen_tmpdir" ] && echo yes || echo no) leftover='$leftover_tmp' out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
+fi
+
+# ===========================================================================
+# 10. Token scoping & hostile hooks/fsmonitor (F3) and attached-HEAD isolation (F4)
+# ===========================================================================
+section "10. Token scoping & hostile hooks/fsmonitor (F3) and attached-HEAD isolation (F4)"
+
+# Helper to verify F3 invariants on recorded git + gh logs.
+verify_f3_token_and_hook_invariants() {
+  local git_log="$1"
+  local gh_log="$2"
+  local expected_tok="$3"
+  local require_subcmds="$4"
+  [ -f "$git_log" ] && [ -f "$gh_log" ] || return 1
+  EXPECTED_TOK="$expected_tok" REQUIRE_SUBCMDS="$require_subcmds" \
+    python3 -I - "$git_log" "$gh_log" <<'PY'
+import json, os, sys
+
+want_tok = os.environ["EXPECTED_TOK"]
+req_subs = set(os.environ["REQUIRE_SUBCMDS"].split(","))
+net_subs = {"ls-remote", "fetch", "push"}
+
+git_recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8")]
+gh_recs = [json.loads(l) for l in open(sys.argv[2], encoding="utf-8")]
+assert git_recs and gh_recs, (len(git_recs), len(gh_recs))
+
+seen_subs = set()
+for rec in git_recs:
+    sub = rec["subcmd"]
+    argv = rec["argv"]
+    seen_subs.add(sub)
+    assert rec["input_token"] == "", f"INPUT_TOKEN leaked to git {sub}: {rec}"
+    c_vals = [argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "-c"]
+    assert "core.hooksPath=/dev/null" in c_vals, f"missing hooksPath=/dev/null on git {sub}: {argv}"
+    assert "core.fsmonitor=false" in c_vals, f"missing fsmonitor=false on git {sub}: {argv}"
+    if sub in net_subs:
+        assert rec["gh_token"] == want_tok, f"expected GH_TOKEN on git_net {sub}: {rec}"
+    else:
+        assert rec["gh_token"] == "", f"GH_TOKEN leaked to local git {sub}: {rec}"
+    if sub == "push":
+        assert "--no-verify" in argv, f"push missing --no-verify: {argv}"
+
+for rec in gh_recs:
+    assert rec["input_token"] == "", f"INPUT_TOKEN leaked to gh: {rec}"
+    assert rec["gh_token"] == want_tok, f"missing GH_TOKEN on gh: {rec}"
+
+missing = req_subs - seen_subs
+assert not missing, f"expected git subcommands not observed: {sorted(missing)} (seen: {sorted(seen_subs)})"
+PY
+}
+
+# 10a (F3). Token scoping and hook/fsmonitor flags verified across full create + update runs
+new_case detached
+printf 'f3-create\n' > "$REPO/docs/edit.txt"
+F3_TOKEN="ghs_f3_scoped_token_424242"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-create.jsonl" run_open_pr \
+  INPUT_TOKEN="$F3_TOKEN" \
+  INPUT_BRANCH="auto/f3-create" \
+  INPUT_LABELS="automation"
+if [ "$RUN_RC" -eq 0 ] \
+  && verify_f3_token_and_hook_invariants \
+    "$T/git-create.jsonl" \
+    "$GHLOG/calls.jsonl" \
+    "$F3_TOKEN" \
+    "check-ref-format,remote,rev-parse,read-tree,add,diff-index,write-tree,commit-tree,ls-remote,push"; then
+  ok "F3: create run scopes GH_TOKEN strictly to git_net/gh, strips INPUT_TOKEN, disables hooks/fsmonitor, uses --no-verify"
+else
+  bad "F3 create token/hook audit" "rc=$RUN_RC stderr=$(cat "$T/stderr")"
+fi
+
+new_case detached
+seed_remote_branch "auto/f3-update" "docs/edit.txt" $'f3-v1\n' >/dev/null
+rm -f "$REPO/docs/remove.txt"
+printf 'f3-v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 80 "auto/f3-update" "main" "Old F3 title" "Body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-update.jsonl" run_open_pr \
+  INPUT_TOKEN="$F3_TOKEN" \
+  INPUT_BRANCH="auto/f3-update" \
+  INPUT_ADD_PATHS=$'docs/edit.txt\ndocs/remove.txt' \
+  INPUT_TITLE="New F3 title" \
+  INPUT_BODY="Body" \
+  INPUT_LABELS="automation"
+if [ "$RUN_RC" -eq 0 ] \
+  && verify_f3_token_and_hook_invariants \
+    "$T/git-update.jsonl" \
+    "$GHLOG/calls.jsonl" \
+    "$F3_TOKEN" \
+    "check-ref-format,remote,rev-parse,read-tree,ls-files,add,diff-index,write-tree,commit-tree,ls-remote,fetch,diff-tree,push"; then
+  ok "F3: update run scopes GH_TOKEN strictly to git_net/gh (including ls-files/diff-tree/fetch), disables hooks/fsmonitor"
+else
+  bad "F3 update token/hook audit" "rc=$RUN_RC stderr=$(cat "$T/stderr")"
+fi
+
+# 10b (F3). End-to-end hostile repo: failing .git/hooks/*, custom core.hooksPath, and core.fsmonitor never execute
+new_case attached
+mkdir -p "$REPO/.git/hooks" "$T/custom-hooks"
+for hook_pair in \
+  "$REPO/.git/hooks/pre-commit:$T/marker-default-pre-commit" \
+  "$REPO/.git/hooks/pre-push:$T/marker-default-pre-push" \
+  "$T/custom-hooks/pre-commit:$T/marker-custom-pre-commit" \
+  "$T/custom-hooks/pre-push:$T/marker-custom-pre-push" \
+  "$T/evil-fsmonitor.sh:$T/marker-fsmonitor"; do
+  hook_file="${hook_pair%%:*}"
+  marker_file="${hook_pair#*:}"
+  cat > "$hook_file" <<EOF
+#!/usr/bin/env bash
+printf 'triggered\n' > "$marker_file"
+exit 99
+EOF
+  chmod +x "$hook_file"
+done
+git_isolated -C "$REPO" config core.hooksPath "$T/custom-hooks"
+git_isolated -C "$REPO" config core.fsmonitor "$T/evil-fsmonitor.sh"
+printf 'hostile-repo-change\n' > "$REPO/docs/edit.txt"
+run_open_pr INPUT_BRANCH="auto/f3-hostile"
+markers_found="$(find "$T" -maxdepth 1 -name 'marker-*' 2>/dev/null || true)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ -z "$markers_found" ] \
+  && git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f3-hostile >/dev/null 2>&1 \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "F3: hostile repo hooks (.git/hooks, core.hooksPath) and core.fsmonitor never execute"
+else
+  bad "F3 hostile repo" "rc=$RUN_RC markers='$markers_found' stderr=$(cat "$T/stderr")"
+fi
+
+# 10c (F4). Attached HEAD create PR -> zero mutation to refs/heads/main, HEAD symref, or .git/index
+new_case attached
+orig_main="$(git_isolated -C "$REPO" rev-parse refs/heads/main)"
+printf 'attached-create\n' > "$REPO/docs/edit.txt"
+run_open_pr INPUT_BRANCH="auto/f4-create"
+pushed_f4="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f4-create 2>/dev/null || true)"
+pushed_parent="$(git_isolated --git-dir="$ORIGIN" rev-parse "${pushed_f4}^" 2>/dev/null || true)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] \
+  && [ "$(git_isolated -C "$REPO" symbolic-ref HEAD)" = "refs/heads/main" ] \
+  && [ -z "$(git_isolated -C "$REPO" diff --cached --name-only)" ] \
+  && [ "$pushed_parent" = "$orig_main" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "F4: attached main create leaves refs/heads/main, HEAD symref, and .git/index untouched"
+else
+  bad "F4 attached create" "rc=$RUN_RC main_same=$([ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] && echo yes || echo no) sym=$(git_isolated -C "$REPO" symbolic-ref HEAD 2>/dev/null || true) staged='$(git_isolated -C "$REPO" diff --cached --name-only)' parent_ok=$([ "$pushed_parent" = "$orig_main" ] && echo yes || echo no) stderr=$(cat "$T/stderr")"
+fi
+
+# 10d (F4). Attached HEAD with pre-existing unrelated staged change in .git/index preserves it untouched
+new_case attached
+orig_main="$(git_isolated -C "$REPO" rev-parse refs/heads/main)"
+printf 'pre-staged-outside\n' > "$REPO/outside/tracked.txt"
+git_isolated -C "$REPO" add outside/tracked.txt
+printf 'scoped-docs-change\n' > "$REPO/docs/edit.txt"
+run_open_pr INPUT_BRANCH="auto/f4-prestaged" INPUT_ADD_PATHS="docs"
+pushed_f4="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f4-prestaged 2>/dev/null || true)"
+staged_after="$(git_isolated -C "$REPO" diff --cached --name-only)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] \
+  && [ "$(git_isolated -C "$REPO" symbolic-ref HEAD)" = "refs/heads/main" ] \
+  && [ "$staged_after" = "outside/tracked.txt" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${pushed_f4}:docs/edit.txt" 2>/dev/null || true)" = "scoped-docs-change" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${pushed_f4}:outside/tracked.txt" 2>/dev/null || true)" = "outside-v1" ]; then
+  ok "F4: attached main preserves pre-existing unrelated staged entry in .git/index without leaking it into PR"
+else
+  bad "F4 attached pre-staged index" "rc=$RUN_RC staged='$staged_after' stderr=$(cat "$T/stderr")"
+fi
+
+# 10e (F4). Attached HEAD update PR -> zero mutation to refs/heads/main or .git/index
+new_case attached
+orig_main="$(git_isolated -C "$REPO" rev-parse refs/heads/main)"
+seed_remote_branch "auto/f4-upd" "docs/edit.txt" $'v1-remote\n' >/dev/null
+printf 'v2-attached-upd\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 81 "auto/f4-upd" "main" "F4 update" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_BRANCH="auto/f4-upd" INPUT_TITLE="F4 update" INPUT_BODY="Body"
+pushed_f4="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/f4-upd)"
+pushed_parent="$(git_isolated --git-dir="$ORIGIN" rev-parse "${pushed_f4}^")"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] \
+  && [ "$(git_isolated -C "$REPO" symbolic-ref HEAD)" = "refs/heads/main" ] \
+  && [ -z "$(git_isolated -C "$REPO" diff --cached --name-only)" ] \
+  && [ "$pushed_parent" = "$orig_main" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "F4: attached main update leaves refs/heads/main, HEAD symref, and .git/index untouched"
+else
+  bad "F4 attached update" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 10f (F4). Attached HEAD idempotent no-push PR -> zero mutation to refs/heads/main, .git/index, or remote
+new_case attached
+orig_main="$(git_isolated -C "$REPO" rev-parse refs/heads/main)"
+old_oid="$(seed_remote_branch "auto/f4-idemp" "docs/edit.txt" $'v2-same\n')"
+printf 'v2-same\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 82 "auto/f4-idemp" "main" "F4 idemp" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_BRANCH="auto/f4-idemp" INPUT_TITLE="F4 idemp" INPUT_BODY="Body"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] \
+  && [ "$(git_isolated -C "$REPO" symbolic-ref HEAD)" = "refs/heads/main" ] \
+  && [ -z "$(git_isolated -C "$REPO" diff --cached --name-only)" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/f4-idemp)" = "$old_oid" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ]; then
+  ok "F4: attached main idempotent no-push leaves refs/heads/main, HEAD symref, .git/index, and remote untouched"
+else
+  bad "F4 attached idempotent" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 10g (F4). Sequential two-invocation test on attached main (add-paths: docs then add-paths: outside)
+new_case attached
+orig_main="$(git_isolated -C "$REPO" rev-parse refs/heads/main)"
+printf 'seq-docs-v2\n' > "$REPO/docs/edit.txt"
+printf 'seq-outside-v2\n' > "$REPO/outside/tracked.txt"
+run_open_pr INPUT_BRANCH="auto/f4-seq-docs" INPUT_ADD_PATHS="docs"
+rc1="$RUN_RC"
+op1="$(read_out "$OUT_FILE" pull-request-operation)"
+: > "$OUT_FILE"
+run_open_pr INPUT_BRANCH="auto/f4-seq-outside" INPUT_ADD_PATHS="outside"
+rc2="$RUN_RC"
+op2="$(read_out "$OUT_FILE" pull-request-operation)"
+oid1="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f4-seq-docs 2>/dev/null || true)"
+oid2="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f4-seq-outside 2>/dev/null || true)"
+if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] \
+  && [ "$op1" = "created" ] && [ "$op2" = "created" ] \
+  && [ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] \
+  && [ "$(git_isolated -C "$REPO" symbolic-ref HEAD)" = "refs/heads/main" ] \
+  && [ -z "$(git_isolated -C "$REPO" diff --cached --name-only)" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" rev-parse "${oid1}^")" = "$orig_main" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" rev-parse "${oid2}^")" = "$orig_main" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${oid1}:docs/edit.txt")" = "seq-docs-v2" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${oid1}:outside/tracked.txt")" = "outside-v1" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${oid2}:outside/tracked.txt")" = "seq-outside-v2" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${oid2}:docs/edit.txt")" = "edit-v1" ]; then
+  ok "F4: sequential two-invocation add-paths on attached main isolates both PRs without moving main"
+else
+  bad "F4 sequential attached invocations" "rc1=$rc1 rc2=$rc2 op1=$op1 op2=$op2 main_same=$([ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] && echo yes || echo no) stderr=$(cat "$T/stderr")"
 fi
 
 echo
