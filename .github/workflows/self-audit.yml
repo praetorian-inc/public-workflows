@@ -35,6 +35,7 @@ on:
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
       - 'test/version-check.test.sh'
+      - 'test/open-pr.test.js'
       - 'test/smoke-graphify-mcp.sh'
   push:
     branches: [main]
@@ -66,6 +67,7 @@ on:
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
       - 'test/version-check.test.sh'
+      - 'test/open-pr.test.js'
       - 'test/smoke-graphify-mcp.sh'
 
 permissions:
@@ -172,6 +174,14 @@ jobs:
       - name: Unit-test version-check dependabot workflow-only exemption (LAB-8464)
         run: bash test/version-check.test.sh
 
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e  # v6.4.0
+        with:
+          node-version: "20"
+
+      - name: Unit-test open-pr action (ENG-12226)
+        run: node --test test/open-pr.test.js
+
       - name: Install zizmor
         env:
           ZIZMOR_VERSION: "1.25.2"
@@ -189,12 +199,12 @@ jobs:
 
       # Full report for visibility (every severity) — does not fail the build.
       - name: zizmor report (informational)
-        run: zizmor --persona=regular --format=plain .github/workflows/ || true
+        run: zizmor --persona=regular --format=plain .github/workflows/ .github/actions/ || true
 
       # Gate: any High-severity finding fails the merge. Accepted lower-severity
       # findings and documented exceptions (# zizmor: ignore[...]) do not.
       - name: zizmor gate (High blocks merge)
-        run: zizmor --persona=regular --min-severity=high --format=plain .github/workflows/
+        run: zizmor --persona=regular --min-severity=high --format=plain .github/workflows/ .github/actions/
 
       - name: actionlint
         # shellcheck at warning+ severity: gate on real issues (injection, undefined

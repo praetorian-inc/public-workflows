@@ -1,0 +1,101 @@
+name: Open Pull Request
+description: >-
+  Detect working-tree changes against HEAD using an isolated temporary index
+  without mutating HEAD, local branches, or .git/index, then create a GitHub-
+  verified commit, update the remote branch, and idempotently create, update,
+  or close a pull request strictly through GitHub's Octokit REST API
+  (actions/github-script) with zero credentials passed to git.
+
+inputs:
+  token:
+    description: >-
+      GitHub token with contents:write and pull-requests:write. Passed only to
+      actions/github-script's Octokit client (never to git). Requested labels
+      should already exist in the repository (auto-creating missing labels also
+      depends on issues:write).
+    required: true
+  branch:
+    description: >-
+      Dedicated automation head branch name for the pull request (must differ
+      from base). Action-owned: force-updated via git.updateRef to a single
+      commit parented on HEAD (verified to be an ancestor of base), including
+      when the branch already exists without an open PR. Never pass a shared
+      or long-lived branch such as release or develop; serialize concurrent
+      workflow runs with GitHub Actions concurrency:.
+    required: true
+  base:
+    description: Target base branch for the pull request.
+    required: false
+    default: "main"
+  add-paths:
+    description: >-
+      Newline-separated repository-relative paths to include. When empty, all
+      working-tree changes are included. Entries absent from both the working
+      tree and HEAD are skipped with a warning; explicitly gitignored paths
+      fail loudly.
+    required: false
+    default: ""
+  commit-message:
+    description: Git commit message.
+    required: true
+  title:
+    description: Pull request title (single line).
+    required: true
+  body:
+    description: Pull request body text.
+    required: false
+    default: ""
+  labels:
+    description: >-
+      Newline-separated existing label names to apply to the pull request.
+    required: false
+    default: ""
+  delete-branch:
+    description: >-
+      When "true" and no changes remain, if HEAD matches remote base, delete
+      the remote branch via Octokit and close the open PR for head=branch and
+      base=base without modifying local branches. When HEAD differs from remote
+      base, logs a warning and emits operation=none.
+    required: false
+    default: "false"
+
+outputs:
+  pull-request-number:
+    description: >-
+      Pull request number for created, updated, closed, or unchanged open pull
+      requests; empty when no pull request was acted on.
+    value: ${{ steps.open-pr.outputs.pull-request-number }}
+  pull-request-url:
+    description: >-
+      Pull request URL for created, updated, closed, or unchanged open pull
+      requests; empty when no pull request was acted on.
+    value: ${{ steps.open-pr.outputs.pull-request-url }}
+  pull-request-operation:
+    description: Operation performed (created, updated, closed, or none).
+    value: ${{ steps.open-pr.outputs.pull-request-operation }}
+  branch:
+    description: Effective head branch name.
+    value: ${{ steps.open-pr.outputs.branch }}
+
+runs:
+  using: composite
+  steps:
+    - name: Commit, push, and open pull request via Octokit
+      id: open-pr
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+      with:
+        github-token: ${{ inputs.token }}
+        script: |
+          const path = require('node:path');
+          const openPr = require(path.join(process.env.ACTION_PATH, 'open-pr.js'));
+          await openPr({ github, context, core });
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        OPEN_PR_BRANCH: ${{ inputs.branch }}
+        OPEN_PR_BASE: ${{ inputs.base }}
+        OPEN_PR_ADD_PATHS: ${{ inputs.add-paths }}
+        OPEN_PR_COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        OPEN_PR_TITLE: ${{ inputs.title }}
+        OPEN_PR_BODY: ${{ inputs.body }}
+        OPEN_PR_LABELS: ${{ inputs.labels }}
+        OPEN_PR_DELETE_BRANCH: ${{ inputs.delete-branch }}
