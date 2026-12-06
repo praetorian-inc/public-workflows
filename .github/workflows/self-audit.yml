@@ -36,6 +36,7 @@ on:
       - 'test/linear-id-required.test.sh'
       - 'test/version-check.test.sh'
       - 'test/smoke-graphify-mcp.sh'
+      - 'test/open-pr.test.sh'
   push:
     branches: [main]
     paths:
@@ -67,6 +68,7 @@ on:
       - 'test/linear-id-required.test.sh'
       - 'test/version-check.test.sh'
       - 'test/smoke-graphify-mcp.sh'
+      - 'test/open-pr.test.sh'
 
 permissions:
   contents: read
@@ -171,6 +173,9 @@ jobs:
 
       - name: Unit-test version-check dependabot workflow-only exemption (LAB-8464)
         run: bash test/version-check.test.sh
+
+      - name: Unit-test open-pr action (ENG-12226)
+        run: bash test/open-pr.test.sh
 
       - name: Install zizmor
         env:
