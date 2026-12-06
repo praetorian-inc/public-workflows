@@ -60,10 +60,11 @@ gh_call_count() {
 }
 
 # Build a GitHub REST /pulls PR object JSON snippet.
-# Usage: pr_json <num> <head_ref> <base_ref> <title> <body> <labels_csv> [head_full] [base_full] [state]
+# Usage: pr_json <num> <head_ref> <base_ref> <title> <body> <labels_csv> [head_full] [base_full] [state] [head_sha]
 pr_json() {
   local num="$1" head_ref="$2" base_ref="$3" title="$4" body="$5" labels_csv="$6"
   local head_full="${7-example/repo}" base_full="${8-example/repo}" state="${9-open}"
+  local head_sha="${10-1111111111111111111111111111111111111111}"
   jq -nc \
     --argjson num "$num" \
     --arg url "https://github.com/${base_full}/pull/${num}" \
@@ -71,6 +72,7 @@ pr_json() {
     --arg title "$title" \
     --arg body "$body" \
     --arg head_ref "$head_ref" \
+    --arg head_sha "$head_sha" \
     --arg base_ref "$base_ref" \
     --arg head_full "$head_full" \
     --arg base_full "$base_full" \
@@ -83,6 +85,7 @@ pr_json() {
       body: $body,
       head: {
         ref: $head_ref,
+        sha: $head_sha,
         repo: (if $head_full == "NULL" then null else {full_name: $head_full} end)
       },
       base: {
@@ -181,6 +184,15 @@ if [ "$cmd" = "api" ]; then
       printf '[]\n'
       exit 0
       ;;
+    PATCH:repos/*/*/pulls/*)
+      printf 'api pr-patch\n' >> "$log_dir/subcommands.log"
+      if [ -f "$fix/pr_patch.fail" ]; then
+        echo "simulated gh api pr patch failure" >&2
+        exit 1
+      fi
+      printf '{}\n'
+      exit 0
+      ;;
   esac
   echo "unexpected gh api invocation: ${method} ${endpoint}" >&2
   exit 99
@@ -259,6 +271,15 @@ if [ "$cmd" = "pr" ] && [ "$sub" = "close" ]; then
   exit 0
 fi
 
+if [ "$cmd" = "pr" ] && [ "$sub" = "comment" ]; then
+  printf 'pr comment\n' >> "$log_dir/subcommands.log"
+  if [ -f "$fix/pr_comment.fail" ]; then
+    echo "simulated gh pr comment failure" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
 echo "unexpected gh invocation: $*" >&2
 exit 99
 GH
@@ -305,6 +326,11 @@ if [ -n "${GIT_ARGS_LOG:-}" ]; then
     --args \
     '{subcmd: $sub, argv: $ARGS.positional, input_token: $input_token, gh_token: $gh_token}' \
     -- "$@" >> "$GIT_ARGS_LOG"
+fi
+
+if [ -n "${GIT_FAIL_SUBCMD:-}" ] && [ "$subcmd" = "$GIT_FAIL_SUBCMD" ]; then
+  echo "simulated git ${subcmd} failure" >&2
+  exit "${GIT_FAIL_RC:-128}"
 fi
 
 rc=0
@@ -664,23 +690,24 @@ else
   bad "clean tree no-op" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
 fi
 
-# 3b (R2-F1). Clean tree + delete-branch=true + fixed branch + same-repo open PR -> closes PR & deletes remote ref via push lease
+# 3b (R2-F1 / R3-F4). Clean tree + delete-branch=true + remote branch matches head.sha -> delete remote first, PATCH closed, comment
 new_case detached
 close_oid="$(seed_remote_branch "auto/update" "docs/edit.txt" $'stale-v2\n')"
-printf '[%s]\n' "$(pr_json 42 "auto/update" "main" "Stale PR" "Body" "")" > "$FIX/pulls.json"
+printf '[%s]\n' "$(pr_json 42 "auto/update" "main" "Stale PR" "Body" "" "example/repo" "example/repo" "open" "$close_oid")" > "$FIX/pulls.json"
 USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr INPUT_DELETE_BRANCH="true"
 close_argv_ok=0
 if [ -f "$GHLOG/calls.jsonl" ] && python3 -I - "$GHLOG/calls.jsonl" <<'PY'
 import json, sys
 records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
-pulls = [r for r in records if r["argv"][:4] == ["api", "--method", "GET", "repos/example/repo/pulls"]]
-assert len(pulls) == 1, pulls
-assert "head=example:auto/update" in pulls[0]["argv"], pulls[0]["argv"]
-close_calls = [r["argv"] for r in records if r["argv"][:2] == ["pr", "close"]]
-assert len(close_calls) == 1, close_calls
-argv = close_calls[0]
-assert "42" in argv and "--delete-branch" not in argv, argv
-assert "--comment" in argv and argv[argv.index("--comment") + 1] == "Closing automatically because no changes remain relative to main.", argv
+argvs = [r["argv"] for r in records]
+pulls = [a for a in argvs if a[:4] == ["api", "--method", "GET", "repos/example/repo/pulls"]]
+assert len(pulls) == 1 and "head=example:auto/update" in pulls[0], pulls
+assert not any(a[:2] == ["pr", "close"] for a in argvs), argvs
+patch_idx = next(i for i, a in enumerate(argvs) if a[:4] == ["api", "--method", "PATCH", "repos/example/repo/pulls/42"])
+assert "state=closed" in argvs[patch_idx], argvs[patch_idx]
+comment_idx = next(i for i, a in enumerate(argvs) if a[:2] == ["pr", "comment"])
+c = argvs[comment_idx]
+assert patch_idx < comment_idx and "42" in c and c[c.index("--body") + 1] == "Closing automatically because no changes remain relative to main.", c
 PY
 then
   close_argv_ok=1
@@ -706,32 +733,33 @@ if [ "$RUN_RC" -eq 0 ] \
   && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/42" ] \
   && [ "$(read_out "$OUT_FILE" branch)" = "auto/update" ] \
   && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ]; then
-  ok "R2-F1: delete-branch=true closes PR without --delete-branch and deletes remote branch via --force-with-lease"
+  ok "R2-F1/R3-F4: delete-branch=true deletes remote via head.sha lease, then PATCHes PR closed and comments"
 else
-  bad "R2-F1 delete-branch close same-repo PR" "rc=$RUN_RC close_ok=$close_argv_ok push_ok=$close_push_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+  bad "R2-F1/R3-F4 delete-branch close same-repo PR" "rc=$RUN_RC close_ok=$close_argv_ok push_ok=$close_push_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
 
-# 3b2 (R2-F1). Both local and remote branch exist -> deletes remote branch only, preserves local branch untouched
+# 3b2 (R2-F1 / R3-F4). Both local and remote branch exist -> deletes remote branch only, preserves local branch untouched
 new_case attached
 local_branch_oid="$(git_isolated -C "$REPO" rev-parse HEAD)"
 git_isolated -C "$REPO" branch "auto/local-keep" "$local_branch_oid"
-seed_remote_branch "auto/local-keep" "docs/edit.txt" $'stale-remote\n' >/dev/null
-printf '[%s]\n' "$(pr_json 43 "auto/local-keep" "main" "Local keep PR" "Body" "")" > "$FIX/pulls.json"
+keep_remote_oid="$(seed_remote_branch "auto/local-keep" "docs/edit.txt" $'stale-remote\n')"
+printf '[%s]\n' "$(pr_json 43 "auto/local-keep" "main" "Local keep PR" "Body" "" "example/repo" "example/repo" "open" "$keep_remote_oid")" > "$FIX/pulls.json"
 run_open_pr INPUT_BRANCH="auto/local-keep" INPUT_DELETE_BRANCH="true"
 local_after="$(git_isolated -C "$REPO" rev-parse --verify refs/heads/auto/local-keep 2>/dev/null || true)"
 if [ "$RUN_RC" -eq 0 ] \
-  && [ "$(gh_call_count "$GHLOG" "pr close")" = "1" ] \
-  && ! grep -F -q '"--delete-branch"' "$GHLOG/calls.jsonl" \
+  && [ "$(gh_call_count "$GHLOG" "api pr-patch")" = "1" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr comment")" = "1" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
   && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/local-keep >/dev/null 2>&1 \
   && [ "$local_after" = "$local_branch_oid" ] \
   && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
   && [ "$(read_out "$OUT_FILE" pull-request-number)" = "43" ]; then
-  ok "R2-F1: delete-branch=true deletes remote branch on origin while leaving local branch untouched"
+  ok "R2-F1/R3-F4: delete-branch=true deletes remote branch on origin while leaving local branch untouched"
 else
-  bad "R2-F1 local branch preserved" "rc=$RUN_RC local_after=$local_after want=$local_branch_oid stderr=$(cat "$T/stderr")"
+  bad "R2-F1/R3-F4 local branch preserved" "rc=$RUN_RC local_after=$local_after want=$local_branch_oid stderr=$(cat "$T/stderr")"
 fi
 
-# 3b3 (R2-F1). Open PR exists but remote branch is already absent -> closes PR cleanly without pushing
+# 3b3 (R2-F1 / R3-F4). Open PR exists but remote branch is already absent -> uses gh pr close --comment without pushing
 new_case detached
 printf '[%s]\n' "$(pr_json 44 "auto/already-gone" "main" "Gone branch PR" "Body" "")" > "$FIX/pulls.json"
 USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr INPUT_BRANCH="auto/already-gone" INPUT_DELETE_BRANCH="true"
@@ -747,12 +775,58 @@ fi
 if [ "$RUN_RC" -eq 0 ] \
   && [ "$zero_pushes" -eq 1 ] \
   && [ "$(gh_call_count "$GHLOG" "pr close")" = "1" ] \
+  && [ "$(gh_call_count "$GHLOG" "api pr-patch")" = "0" ] \
   && ! grep -F -q '"--delete-branch"' "$GHLOG/calls.jsonl" \
   && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
   && [ "$(read_out "$OUT_FILE" pull-request-number)" = "44" ]; then
-  ok "R2-F1: delete-branch=true closes PR cleanly with zero pushes when remote branch is already absent"
+  ok "R2-F1/R3-F4: delete-branch=true uses gh pr close --comment with zero pushes when remote branch is absent"
 else
-  bad "R2-F1 remote already absent" "rc=$RUN_RC zero_pushes=$zero_pushes op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+  bad "R2-F1/R3-F4 remote already absent" "rc=$RUN_RC zero_pushes=$zero_pushes op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 3b4 (R3-F4). Remote branch moved past find_open_pr's head.sha -> fails closed, zero PATCH/close/delete calls
+new_case detached
+moved_oid="$(seed_remote_branch "auto/moved-head" "docs/edit.txt" $'new-commit\n')"
+printf '[%s]\n' "$(pr_json 45 "auto/moved-head" "main" "Stale sha PR" "Body" "" "example/repo" "example/repo" "open" "2222222222222222222222222222222222222222")" > "$FIX/pulls.json"
+run_open_pr INPUT_BRANCH="auto/moved-head" INPUT_DELETE_BRANCH="true"
+if [ "$RUN_RC" -ne 0 ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/moved-head 2>/dev/null || true)" = "$moved_oid" ] \
+  && [ "$(gh_call_count "$GHLOG" "api pr-patch")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr comment")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "R3-F4: remote branch moved past PR head.sha fails closed without deleting branch or closing PR"
+else
+  bad "R3-F4 head.sha mismatch" "rc=$RUN_RC patch=$(gh_call_count "$GHLOG" "api pr-patch") close=$(gh_call_count "$GHLOG" "pr close") stderr=$(cat "$T/stderr")"
+fi
+
+# 3b5 (R3-F4). Remote branch delete push fails -> fails closed, zero PATCH/close/comment calls (PR stays open)
+new_case detached
+del_fail_oid="$(seed_remote_branch "auto/del-fail" "docs/edit.txt" $'keep-open\n')"
+printf '[%s]\n' "$(pr_json 46 "auto/del-fail" "main" "Delete fails PR" "Body" "" "example/repo" "example/repo" "open" "$del_fail_oid")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_FAIL_SUBCMD="push" GIT_FAIL_RC="1" run_open_pr INPUT_BRANCH="auto/del-fail" INPUT_DELETE_BRANCH="true"
+if [ "$RUN_RC" -ne 0 ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/del-fail 2>/dev/null || true)" = "$del_fail_oid" ] \
+  && [ "$(gh_call_count "$GHLOG" "api pr-patch")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr comment")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "R3-F4: failed remote branch delete leaves PR open (zero PATCH/close/comment calls)"
+else
+  bad "R3-F4 remote delete failure" "rc=$RUN_RC patch=$(gh_call_count "$GHLOG" "api pr-patch") close=$(gh_call_count "$GHLOG" "pr close") stderr=$(cat "$T/stderr")"
+fi
+
+# 3b6 (R3-F3). Failing git ls-remote (exit 128) in Phase 3 fails closed on Bash 3.2
+new_case detached
+printf '[%s]\n' "$(pr_json 47 "auto/lsfail-p3" "main" "ls-remote fail PR" "Body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_FAIL_SUBCMD="ls-remote" GIT_FAIL_RC="128" run_open_pr INPUT_BRANCH="auto/lsfail-p3" INPUT_DELETE_BRANCH="true"
+if [ "$RUN_RC" -ne 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "api pr-patch")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "R3-F3: failing git ls-remote (exit 128) in Phase 3 delete-branch fails closed"
+else
+  bad "R3-F3 Phase 3 ls-remote fail" "rc=$RUN_RC close=$(gh_call_count "$GHLOG" "pr close") stderr=$(cat "$T/stderr")"
 fi
 
 # 3c. Clean tree + delete-branch=true + fork open PR -> ignores fork PR
@@ -1100,21 +1174,22 @@ else
   bad "F5 missing add-paths" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
 
-# 5e (F5 + R2-F1). add-paths absent everywhere + delete-branch=true + open PR + HEAD == origin/main -> closes PR & deletes remote ref
+# 5e (F5 + R2-F1 + R3-F4). add-paths absent everywhere + delete-branch=true + open PR -> deletes remote ref, PATCHes closed, comments
 new_case detached
-seed_remote_branch "auto/f5-close" "generated/out.txt" $'old-gen\n' >/dev/null
-printf '[%s]\n' "$(pr_json 42 "auto/f5-close" "main" "Stale generated PR" "Body" "")" > "$FIX/pulls.json"
+f5_remote_oid="$(seed_remote_branch "auto/f5-close" "generated/out.txt" $'old-gen\n')"
+printf '[%s]\n' "$(pr_json 42 "auto/f5-close" "main" "Stale generated PR" "Body" "" "example/repo" "example/repo" "open" "$f5_remote_oid")" > "$FIX/pulls.json"
 run_open_pr INPUT_BRANCH="auto/f5-close" INPUT_ADD_PATHS="generated/" INPUT_DELETE_BRANCH="true"
 if [ "$RUN_RC" -eq 0 ] \
   && grep -F -q "skipping: generated/" "$T/stderr" \
-  && [ "$(gh_call_count "$GHLOG" "pr close")" = "1" ] \
-  && ! grep -F -q '"--delete-branch"' "$GHLOG/calls.jsonl" \
+  && [ "$(gh_call_count "$GHLOG" "api pr-patch")" = "1" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr comment")" = "1" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
   && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f5-close >/dev/null 2>&1 \
   && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
   && [ "$(read_out "$OUT_FILE" pull-request-number)" = "42" ]; then
-  ok "F5/R2-F1: missing add-paths + delete-branch=true + HEAD == origin/main closes PR without --delete-branch and removes remote ref"
+  ok "F5/R2-F1/R3-F4: missing add-paths + delete-branch=true deletes remote ref, PATCHes PR closed, and comments"
 else
-  bad "F5 missing add-paths delete-branch close" "rc=$RUN_RC close=$(gh_call_count "$GHLOG" "pr close") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+  bad "F5 missing add-paths delete-branch close" "rc=$RUN_RC patch=$(gh_call_count "$GHLOG" "api pr-patch") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
 
 # 5f (F5). Mixed add-paths (one absent, one modified) -> warns on absent, commits modified, creates PR
@@ -1307,6 +1382,37 @@ if [ "$RUN_RC" -eq 0 ] \
   ok "R2-F3: merge commit on remote PR branch triggers clean single-parent rebase push onto BASE_HEAD_OID"
 else
   bad "R2-F3 merge commit rebase" "rc=$RUN_RC had_p2=$had_second_parent oid_changed=$([ "$merge_oid" != "$new_oid" ] && echo yes || echo no) parent_ok=$([ "$new_parent" = "$main1_oid" ] && echo yes || echo no) op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6b5 (R3-F2). Full (non-shallow) multi-commit clone stays non-shallow after updating remote PR branch
+new_case detached
+advance_origin_main "outside/tracked.txt" $'main-full-v2\n' "second main commit" >/dev/null
+seed_remote_branch "auto/r3f2-full" "docs/edit.txt" $'full-v1\n' >/dev/null
+printf 'full-v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 88 "auto/r3f2-full" "main" "Full clone PR" "Body" "")" > "$FIX/pulls.json"
+before_shallow="$(git_isolated -C "$REPO" rev-parse --is-shallow-repository)"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  INPUT_BRANCH="auto/r3f2-full" \
+  INPUT_TITLE="Full clone PR" \
+  INPUT_BODY="Body"
+after_shallow="$(git_isolated -C "$REPO" rev-parse --is-shallow-repository)"
+no_depth_fetch=0
+if [ -f "$T/git-args.jsonl" ] && python3 -I - "$T/git-args.jsonl" <<'PY'
+import json, sys
+fetches = [json.loads(l)["argv"] for l in open(sys.argv[1], encoding="utf-8") if json.loads(l)["subcmd"] == "fetch"]
+assert len(fetches) == 1 and not any(a.startswith("--depth") for a in fetches[0]), fetches
+PY
+then
+  no_depth_fetch=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$before_shallow" = "false" ] \
+  && [ "$after_shallow" = "false" ] \
+  && [ "$no_depth_fetch" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "R3-F2: non-shallow full clone remains non-shallow after remote PR fetch/update"
+else
+  bad "R3-F2 non-shallow preserved" "rc=$RUN_RC before=$before_shallow after=$after_shallow no_depth=$no_depth_fetch stderr=$(cat "$T/stderr")"
 fi
 
 # 6c & 6d. Content unchanged, title or body changed -> skips push, runs gh pr edit, operation=updated
@@ -1643,11 +1749,28 @@ assert_malformed_pulls_fails_closed() {
 assert_malformed_pulls_fails_closed "non-list JSON object (Phase 5)" '{"number":42}' dirty
 assert_malformed_pulls_fails_closed "non-dict entry in array (Phase 5)" '["not-an-object"]' dirty
 assert_malformed_pulls_fails_closed "corrupt JSON (Phase 5)" '{not-valid-json' dirty
-assert_malformed_pulls_fails_closed "non-http html_url javascript: (Phase 5)" '[{"number":42,"html_url":"javascript:alert(1)","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
-assert_malformed_pulls_fails_closed "non-http html_url ftp:// (Phase 5)" '[{"number":42,"html_url":"ftp://example.com/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
-assert_malformed_pulls_fails_closed "invalid PR number (Phase 5)" '[{"number":"42","html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
-assert_malformed_pulls_fails_closed "invalid labels field (Phase 5)" '[{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":"bad"}]' dirty
+assert_malformed_pulls_fails_closed "non-http html_url javascript: (Phase 5)" '[{"number":42,"html_url":"javascript:alert(1)","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","sha":"1111111111111111111111111111111111111111","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "non-http html_url ftp:// (Phase 5)" '[{"number":42,"html_url":"ftp://example.com/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","sha":"1111111111111111111111111111111111111111","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "invalid PR number (Phase 5)" '[{"number":"42","html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","sha":"1111111111111111111111111111111111111111","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "missing head.sha (R3-F4)" '[{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "invalid head.sha (R3-F4)" '[{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","sha":"not-a-valid-sha","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "invalid labels field (Phase 5)" '[{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","sha":"1111111111111111111111111111111111111111","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":"bad"}]' dirty
 assert_malformed_pulls_fails_closed "non-list JSON (Phase 3 delete-branch)" '{"number":42}' close
+
+# 7e2 (R3-F3). Failing git ls-remote (exit 128) in Phase 5 fails closed on Bash 3.2
+new_case detached
+seed_remote_branch "auto/lsfail-p5" "docs/edit.txt" $'v1\n' >/dev/null
+printf 'v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 48 "auto/lsfail-p5" "main" "ls-remote fail update" "Body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_FAIL_SUBCMD="ls-remote" GIT_FAIL_RC="128" run_open_pr INPUT_BRANCH="auto/lsfail-p5"
+if [ "$RUN_RC" -ne 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "R3-F3: failing git ls-remote (exit 128) in Phase 5 update fails closed"
+else
+  bad "R3-F3 Phase 5 ls-remote fail" "rc=$RUN_RC create=$(gh_call_count "$GHLOG" "pr create") edit=$(gh_call_count "$GHLOG" "pr edit") stderr=$(cat "$T/stderr")"
+fi
 
 # Stage a concurrent remote commit ready to push during a race trigger.
 prepare_race_pusher() {
@@ -1881,6 +2004,14 @@ assert_pushurl_or_rewrite_fails "R4-V1: fails closed on multi-URL remote.origin.
   "remote.origin.pushurl" "https://evil.example.com/org/repo.git"
 assert_pushurl_or_rewrite_fails "R4-V1: fails closed on multi-URL remote.origin.url (valid first + second fetch URL)" \
   "remote.origin.url" "https://github.com/attacker/other.git"
+assert_pushurl_or_rewrite_fails "R3-F1: fails closed on authority confusion (?@github.com)" \
+  "remote.origin.pushurl" "https://evil.example.com?@github.com/org/repo.git"
+assert_pushurl_or_rewrite_fails "R3-F1: fails closed on authority confusion (#@github.com)" \
+  "remote.origin.pushurl" "https://evil.example.com#@github.com/org/repo.git"
+assert_pushurl_or_rewrite_fails 'R3-F1: fails closed on authority confusion (\@github.com)' \
+  "remote.origin.pushurl" 'https://evil.example.com\@github.com/org/repo.git'
+assert_pushurl_or_rewrite_fails "R3-F1: fails closed on double-@ authority (user@a@github.com)" \
+  "remote.origin.pushurl" "https://user@a@github.com/org/repo.git"
 
 # ===========================================================================
 # 9. Error-injection coverage (V4), invalid gh pr create output (O3), and SIGTERM cleanup (O2)
@@ -1909,6 +2040,11 @@ assert_gh_error_fails_closed() {
     close)
       printf '[%s]\n' "$(pr_json 71 "auto/err" "main" "Stale PR" "Body" "")" > "$FIX/pulls.json"
       ;;
+    close-with-remote)
+      local err_remote_oid
+      err_remote_oid="$(seed_remote_branch "auto/err" "docs/edit.txt" $'v2-stale\n')"
+      printf '[%s]\n' "$(pr_json 73 "auto/err" "main" "Stale PR" "Body" "" "example/repo" "example/repo" "open" "$err_remote_oid")" > "$FIX/pulls.json"
+      ;;
     update-labels)
       seed_remote_branch "auto/err" "docs/edit.txt" $'v2-same\n' >/dev/null
       printf 'v2-same\n' > "$REPO/docs/edit.txt"
@@ -1930,6 +2066,8 @@ assert_gh_error_fails_closed "pr_create.fail" "pr_create.fail" create
 assert_gh_error_fails_closed "pr_view.fail" "pr_view.fail" view
 assert_gh_error_fails_closed "pr_edit.fail" "pr_edit.fail" edit INPUT_TITLE="New title" INPUT_BODY="Body"
 assert_gh_error_fails_closed "pr_close.fail" "pr_close.fail" close INPUT_DELETE_BRANCH="true"
+assert_gh_error_fails_closed "pr_patch.fail (R3-F4)" "pr_patch.fail" close-with-remote INPUT_DELETE_BRANCH="true"
+assert_gh_error_fails_closed "pr_comment.fail (R3-F4)" "pr_comment.fail" close-with-remote INPUT_DELETE_BRANCH="true"
 assert_gh_error_fails_closed "labels_api.fail (on create)" "labels_api.fail" create INPUT_LABELS="automation"
 assert_gh_error_fails_closed "labels_api.fail (on update)" "labels_api.fail" update-labels INPUT_TITLE="Same title" INPUT_BODY="Body" INPUT_LABELS="automation"
 
@@ -2211,6 +2349,22 @@ if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ] \
   ok "F4: sequential two-invocation add-paths on attached main isolates both PRs without moving main"
 else
   bad "F4 sequential attached invocations" "rc1=$rc1 rc2=$rc2 op1=$op1 op2=$op2 main_same=$([ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] && echo yes || echo no) stderr=$(cat "$T/stderr")"
+fi
+
+# 10h (R3-F5). Attached checkout branch != base fails closed before staging/committing/pushing
+new_case attached
+orig_main="$(git_isolated -C "$REPO" rev-parse refs/heads/main)"
+printf 'wrong-base-change\n' > "$REPO/docs/edit.txt"
+run_open_pr INPUT_BRANCH="auto/r3f5" INPUT_BASE="release"
+if [ "$RUN_RC" -ne 0 ] \
+  && grep -F -q "does not match base" "$T/stderr" \
+  && [ "$(git_isolated -C "$REPO" rev-parse refs/heads/main)" = "$orig_main" ] \
+  && [ -z "$(git_isolated -C "$REPO" diff --cached --name-only)" ] \
+  && [ "$(gh_call_count "$GHLOG" "")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "R3-F5: attached checkout branch (main) != base (release) fails closed before any git/gh mutation"
+else
+  bad "R3-F5 attached branch != base" "rc=$RUN_RC gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
 fi
 
 echo

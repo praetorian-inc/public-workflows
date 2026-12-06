@@ -1301,7 +1301,7 @@ jobs:
 >
 > **Token notes:** Pull requests opened with `GITHUB_TOKEN` do not trigger `pull_request` workflows by GitHub design; pass a short-lived GitHub App token if CI checks must run on the created PR. Requested labels should already exist in the repository: `pull-requests: write` attaches existing labels, while auto-creating missing labels via the issues labels endpoint additionally depends on `issues: write` permissions.
 >
-> **Operational notes:** Only `github.com` repositories are supported (non-`github.com` `GH_HOST`, `GITHUB_SERVER_URL`, `GH_REPO`, or `origin` hosts fail closed). Local `HEAD`, local branches, and `.git/index` are never mutated. Fixed-branch workflows (`branch-suffix: ""`) should check out `base` and configure a workflow/job `concurrency:` group to avoid concurrent push races against the same branch.
+> **Operational notes:** Only `github.com` repositories are supported (non-`github.com` `GH_HOST`, `GITHUB_SERVER_URL`, `GH_REPO`, or `origin` hosts fail closed). Runner prerequisites: `git`, `gh`, and `python3` (all preinstalled on GitHub-hosted runners). Local `HEAD`, local branches, and `.git/index` are never mutated; attached checkouts must be on `base` (detached `HEAD` checkouts are also accepted). When `add-paths` is set, push is skipped if in-scope files and their `base` baseline are unchanged — unrelated commits on `base` do not churn open PRs, while in-scope changes on `base` trigger a clean rebase push. Fixed-branch workflows (`branch-suffix: ""`) should check out `base` and configure a workflow/job `concurrency:` group to avoid concurrent push races against the same branch.
 
 **Inputs:**
 
