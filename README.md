@@ -1254,6 +1254,81 @@ These reusables exist to be composed by the workflows above; consumer repos don'
 
 - **`preflight.yml`** — shared preflight for the AI reviewers (`claude-code` / `codex-code` / `gemini-code` / `grok-code`). Determines whether a PR has code changes worth reviewing (skips docs/config-only PRs, saving ~$1–2 of LLM cost per PR at ~30s of runner time), enforces the same-repo-only gate, and honors the `@claude`/`@codex`/`@gemini`/`@grok` mention bypass for commenters with write or admin access, up to the re-review cap (3 per reviewer per PR; the `extra-review-round` label lifts it — see **Re-review cap, queueing and notices**). Takes `mention_keyword` + `reviewer_name` inputs; outputs `has_code`. `synchronize` is intentionally excluded (reviewers run on `opened`/`ready_for_review` only), and `.github/` changes are NOT treated as docs-only — CI config deserves review.
 
+## Available composite actions
+
+### `.github/actions/open-pr` — Commit, push, and open pull request
+
+First-party composite action that stages working-tree changes, commits on top of `HEAD` (including detached `HEAD`), pushes using ephemeral memory-only Git authentication (`gh auth git-credential`, compatible with `actions/checkout` `persist-credentials: false`), and idempotently opens, updates, or closes a pull request. All inputs are validated fail-closed before any `git` or `gh` mutation, and pushing directly to `base` is refused.
+
+**Minimal caller** (drop into a workflow job with `contents: write` and `pull-requests: write`):
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Generate updates
+        run: ./scripts/generate.sh
+
+      - name: Open pull request
+        id: pr
+        uses: praetorian-inc/public-workflows/.github/actions/open-pr@<SHA>  # vX.Y.Z
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: chore/sync-generated
+          base: main
+          add-paths: |
+            generated/
+          commit-message: "chore: sync generated files"
+          title: "chore: sync generated files"
+          body: "Automated update from scheduled workflow."
+          labels: |
+            automated
+```
+
+> **Security note (two-job read/write split):** Whenever untrusted code, third-party build steps, or PR-controlled inputs run to produce the files for a pull request, do **not** run them in the same job as `.github/actions/open-pr`. Run the generation step in a `contents: read` job (no write tokens), upload only the generated output as a workflow artifact, and invoke `.github/actions/open-pr` from a separate `contents: write` / `pull-requests: write` job that downloads the artifact and executes no untrusted code.
+>
+> **Token notes:** Pull requests opened with `GITHUB_TOKEN` do not trigger `pull_request` workflows by GitHub design; pass a short-lived GitHub App token if CI checks must run on the created PR. Requested labels should already exist in the repository: `pull-requests: write` attaches existing labels, while auto-creating missing labels via the issues labels endpoint additionally depends on `issues: write` permissions.
+
+**Inputs:**
+
+| Input | Required | Default | Purpose |
+|---|---|---|---|
+| `token` | yes | — | GitHub token with `contents: write` and `pull-requests: write` (requested labels should pre-exist; auto-creating missing labels additionally depends on `issues: write`) |
+| `branch` | yes | — | Target head branch name for the PR (must differ from `base`, cannot start with `-` or `refs/`) |
+| `branch-suffix` | no | `""` | Optional suffix mode: `""` (fixed branch) or `"timestamp"` (appends `-<unix-epoch>`) |
+| `base` | no | `main` | Target base branch name |
+| `add-paths` | no | `""` | Newline-separated repo-relative paths to stage (empty stages the entire working tree; rejects whitespace-only input, `-*`, `/*`, `:*` pathspec magic, control characters, and `..` components) |
+| `commit-message` | yes | — | Git commit message |
+| `title` | yes | — | Pull request title (single line) |
+| `body` | no | `""` | Pull request body text (mutually exclusive with `body-file`) |
+| `body-file` | no | `""` | Path to a readable non-symlink regular file containing the PR body (mutually exclusive with `body`) |
+| `labels` | no | `""` | Newline-separated label names to apply (rejects `-*` and control characters) |
+| `draft` | no | `"false"` | Open newly created PRs as drafts (`"true"` or `"false"`) |
+| `delete-branch` | no | `"false"` | When `"true"` and no changes remain vs `base` on a fixed branch (`branch-suffix == ""`), close any open PR for `head=branch, base=base` with `--delete-branch` |
+| `author-name` | no | `github-actions[bot]` | Git commit author and committer name |
+| `author-email` | no | `41898282+github-actions[bot]@users.noreply.github.com` | Git commit author and committer email |
+
+**Outputs:**
+
+| Output | Description |
+|---|---|
+| `pull-request-number` | Pull request number for `created`, `updated`, `closed`, or unchanged open PRs (empty when no PR was acted on) |
+| `pull-request-url` | Pull request URL (empty when no PR was acted on) |
+| `pull-request-operation` | Operation performed: `created`, `updated`, `closed`, or `none` |
+| `branch` | Effective head branch name resolved or pushed |
+
 ## Pinning requirements
 
 Consumers **must** pin reusable workflow references by SHA (not tag or branch) per the org's supply-chain hardening policy:

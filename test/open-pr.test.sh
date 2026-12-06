@@ -1,0 +1,1628 @@
+#!/usr/bin/env bash
+#
+# Unit and integration tests for .github/actions/open-pr (ENG-12226).
+#
+# Exercises .github/actions/open-pr/action.yml (static contract) and
+# .github/actions/open-pr/open-pr.sh against a real local bare git repo
+# (file:// origin) and a fake `gh` shim on PATH.
+#
+# Compatible with macOS (Bash 3.2) and Ubuntu runners (Bash 5+).
+# Requires: bash, git, jq, python3 with PyYAML.
+#
+# Usage: bash test/open-pr.test.sh
+#
+set -uo pipefail
+
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+ACTION_YML="$REPO_ROOT/.github/actions/open-pr/action.yml"
+SCRIPT="$REPO_ROOT/.github/actions/open-pr/open-pr.sh"
+
+for dep in git jq python3; do
+  command -v "$dep" >/dev/null 2>&1 || { echo "ERROR: $dep is required" >&2; exit 1; }
+done
+
+REAL_GIT="$(command -v git)"
+
+WORKDIR="$(mktemp -d)" || { echo "ERROR: mktemp failed" >&2; exit 1; }
+trap 'rm -rf -- "$WORKDIR"' EXIT
+mkdir -p "$WORKDIR/fixture-home"
+
+# Isolated real git for fixture setup/inspection (never reads host ~/.gitconfig).
+git_isolated() {
+  HOME="$WORKDIR/fixture-home" GIT_CONFIG_NOSYSTEM=1 "$REAL_GIT" "$@"
+}
+
+PASS=0
+FAIL=0
+CASE_N=0
+
+ok()  { printf '  PASS  %s\n' "$1"; PASS=$((PASS + 1)); }
+bad() { printf '  FAIL  %s\n' "$1"; printf '        %s\n' "$2"; FAIL=$((FAIL + 1)); }
+section() { printf '\n%s\n' "$1"; }
+
+read_out() {
+  local file="$1" key="$2"
+  grep -E "^${key}=" "$file" | tail -n 1 | sed "s/^${key}=//"
+}
+
+gh_call_count() {
+  local log_dir="$1" subcmd="$2"
+  local file="$log_dir/subcommands.log"
+  if [ ! -f "$file" ]; then
+    printf '0\n'
+    return 0
+  fi
+  if [ -z "$subcmd" ]; then
+    wc -l < "$file" | tr -d ' '
+  else
+    grep -c -F -x -- "$subcmd" "$file" 2>/dev/null || true
+  fi
+}
+
+# Build a GitHub REST /pulls PR object JSON snippet.
+# Usage: pr_json <num> <head_ref> <base_ref> <title> <body> <labels_csv> [head_full] [base_full] [state]
+pr_json() {
+  local num="$1" head_ref="$2" base_ref="$3" title="$4" body="$5" labels_csv="$6"
+  local head_full="${7-example/repo}" base_full="${8-example/repo}" state="${9-open}"
+  jq -nc \
+    --argjson num "$num" \
+    --arg url "https://github.com/${base_full}/pull/${num}" \
+    --arg state "$state" \
+    --arg title "$title" \
+    --arg body "$body" \
+    --arg head_ref "$head_ref" \
+    --arg base_ref "$base_ref" \
+    --arg head_full "$head_full" \
+    --arg base_full "$base_full" \
+    --arg labels_csv "$labels_csv" \
+    '{
+      number: $num,
+      html_url: $url,
+      state: $state,
+      title: $title,
+      body: $body,
+      head: {
+        ref: $head_ref,
+        repo: (if $head_full == "NULL" then null else {full_name: $head_full} end)
+      },
+      base: {
+        ref: $base_ref,
+        repo: {full_name: $base_full}
+      },
+      labels: (if $labels_csv == "" then [] else ($labels_csv | split(",") | map({name: .})) end)
+    }'
+}
+
+# Install fake `gh` shim matching open-pr.sh's REST /pulls + labels API,
+# pr create/view/edit/close, and auth git-credential contract.
+install_fake_gh() {
+  local bin="$WORKDIR/bin"
+  mkdir -p "$bin"
+  cat > "$bin/gh" <<'GH'
+#!/usr/bin/env bash
+set -u
+
+fix="${GH_FIXTURE:?}"
+log_dir="${GH_LOG_DIR:?}"
+mkdir -p "$log_dir"
+
+jq -nc \
+  --arg token "${GH_TOKEN-}" \
+  --arg repo "${GH_REPO-}" \
+  --arg prompt "${GIT_TERMINAL_PROMPT-}" \
+  --args \
+  '{argv: $ARGS.positional, gh_token: $token, gh_repo: $repo, git_terminal_prompt: $prompt}' \
+  -- "$@" >> "$log_dir/calls.jsonl"
+
+cmd="${1:-}"
+sub="${2:-}"
+
+if [ "$cmd" = "auth" ] && [ "$sub" = "git-credential" ]; then
+  printf 'auth git-credential\n' >> "$log_dir/subcommands.log"
+  cat >/dev/null || true
+  printf 'protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n' "${GH_TOKEN-}"
+  exit 0
+fi
+
+if [ "$cmd" = "api" ]; then
+  method="GET"
+  endpoint=""
+  input_file=""
+  prev=""
+  shift
+  for arg in "$@"; do
+    case "$prev" in
+      --method|-X) method="$arg"; prev=""; continue ;;
+      --input) input_file="$arg"; prev=""; continue ;;
+      -f|-F|-H) prev=""; continue ;;
+    esac
+    case "$arg" in
+      --method|-X|--input|-f|-F|-H) prev="$arg" ;;
+      -*) ;;
+      *)
+        if [ -z "$endpoint" ]; then
+          endpoint="$arg"
+        fi
+        ;;
+    esac
+  done
+
+  case "${method}:${endpoint}" in
+    GET:repos/*/*/pulls)
+      printf 'api pulls\n' >> "$log_dir/subcommands.log"
+      if [ -f "$fix/pulls.sigterm_pid" ]; then
+        target_pid="$(cat "$fix/pulls.sigterm_pid")"
+        ls -d "${TMPDIR:-/tmp}"/open-pr.* > "$log_dir/sigterm-tmpdir.txt" 2>/dev/null || true
+        kill -TERM "$target_pid" 2>/dev/null || true
+        printf '[]\n'
+        exit 0
+      fi
+      if [ -f "$fix/pulls.fail" ]; then
+        echo "simulated gh api pulls failure" >&2
+        exit 1
+      fi
+      if [ -f "$fix/pulls.json" ]; then
+        cat "$fix/pulls.json"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+      ;;
+    POST:repos/*/*/issues/*/labels)
+      printf 'api labels\n' >> "$log_dir/subcommands.log"
+      if [ -f "$fix/labels_api.fail" ]; then
+        echo "simulated gh api labels failure" >&2
+        exit 1
+      fi
+      if [ -n "$input_file" ] && [ -f "$input_file" ]; then
+        cp -- "$input_file" "$log_dir/api-input.json"
+      fi
+      printf '[]\n'
+      exit 0
+      ;;
+  esac
+  echo "unexpected gh api invocation: ${method} ${endpoint}" >&2
+  exit 99
+fi
+
+if [ "$cmd" = "pr" ] && [ "$sub" = "create" ]; then
+  printf 'pr create\n' >> "$log_dir/subcommands.log"
+  if [ -f "$fix/pr_create.fail" ]; then
+    echo "simulated gh pr create failure" >&2
+    exit 1
+  fi
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--body-file" ] && [ -f "$arg" ]; then
+      cp -- "$arg" "$log_dir/create-body.txt"
+    fi
+    prev="$arg"
+  done
+  if [ -f "$fix/pr_create.url" ]; then
+    cat "$fix/pr_create.url"
+  else
+    printf 'https://github.com/example/repo/pull/101\n'
+  fi
+  exit 0
+fi
+
+if [ "$cmd" = "pr" ] && [ "$sub" = "view" ]; then
+  printf 'pr view\n' >> "$log_dir/subcommands.log"
+  if [ -f "$fix/pr_view.fail" ]; then
+    echo "simulated gh pr view failure" >&2
+    exit 1
+  fi
+  jq_expr=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--jq" ]; then
+      jq_expr="$arg"
+    fi
+    prev="$arg"
+  done
+  json_file="$fix/pr_view.json"
+  if [ ! -f "$json_file" ]; then
+    json_file="$log_dir/default-pr-view.json"
+    printf '{"number":101}\n' > "$json_file"
+  fi
+  if [ -n "$jq_expr" ]; then
+    jq -r "$jq_expr" "$json_file"
+  else
+    cat "$json_file"
+  fi
+  exit 0
+fi
+
+if [ "$cmd" = "pr" ] && [ "$sub" = "edit" ]; then
+  printf 'pr edit\n' >> "$log_dir/subcommands.log"
+  if [ -f "$fix/pr_edit.fail" ]; then
+    echo "simulated gh pr edit failure" >&2
+    exit 1
+  fi
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--body-file" ] && [ -f "$arg" ]; then
+      cp -- "$arg" "$log_dir/edit-body.txt"
+    fi
+    prev="$arg"
+  done
+  exit 0
+fi
+
+if [ "$cmd" = "pr" ] && [ "$sub" = "close" ]; then
+  printf 'pr close\n' >> "$log_dir/subcommands.log"
+  if [ -f "$fix/pr_close.fail" ]; then
+    echo "simulated gh pr close failure" >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+echo "unexpected gh invocation: $*" >&2
+exit 99
+GH
+  chmod +x "$bin/gh"
+}
+
+# Install an opt-in git wrapper used only by tests that inspect push args or
+# deterministically inject a concurrent remote push between git phases.
+install_git_wrapper() {
+  local wrap="$WORKDIR/gitwrap"
+  mkdir -p "$wrap"
+  cat > "$wrap/git" <<'GITWRAP'
+#!/usr/bin/env bash
+set -u
+
+real_git="${REAL_GIT:?}"
+
+# Identify git subcommand past leading -c/-C/flag options.
+subcmd=""
+skip_next=0
+for arg in "$@"; do
+  if [ "$skip_next" -eq 1 ]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    -c|-C|--git-dir|--work-tree|--namespace|--config-env)
+      skip_next=1
+      ;;
+    -*)
+      ;;
+    *)
+      subcmd="$arg"
+      break
+      ;;
+  esac
+done
+
+if [ -n "${GIT_ARGS_LOG:-}" ]; then
+  jq -nc --arg sub "$subcmd" --args '{subcmd: $sub, argv: $ARGS.positional}' -- "$@" >> "$GIT_ARGS_LOG"
+fi
+
+rc=0
+"$real_git" "$@" || rc=$?
+
+if [ "$rc" -eq 0 ] && [ -n "${GIT_RACE_TRIGGER:-}" ] && [ "$subcmd" = "$GIT_RACE_TRIGGER" ]; then
+  sentinel="${GIT_RACE_SENTINEL:?}"
+  if [ ! -f "$sentinel" ]; then
+    : > "$sentinel"
+    pusher="${GIT_RACE_PUSHER:?}"
+    branch="${GIT_RACE_BRANCH:?}"
+    "$real_git" -C "$pusher" push -q origin "HEAD:refs/heads/$branch" >/dev/null 2>&1 || true
+  fi
+fi
+
+exit "$rc"
+GITWRAP
+  chmod +x "$wrap/git"
+}
+
+# Build one base bare-origin + clone template so per-case setup is fast and isolated.
+init_template() {
+  local tpl="$WORKDIR/template"
+  local origin="$tpl/origin.git"
+  local repo="$tpl/repo"
+  mkdir -p "$tpl"
+  git_isolated init -q --bare -b main "$origin"
+  git_isolated clone -q "file://$origin" "$repo" 2>/dev/null
+  mkdir -p "$repo/docs" "$repo/outside"
+  printf 'keep-v1\n' > "$repo/docs/keep.txt"
+  printf 'edit-v1\n' > "$repo/docs/edit.txt"
+  printf 'remove-v1\n' > "$repo/docs/remove.txt"
+  printf 'outside-v1\n' > "$repo/outside/tracked.txt"
+  git_isolated -C "$repo" add -A
+  git_isolated -C "$repo" \
+    -c user.name="Fixture Seed" \
+    -c user.email="seed@example.com" \
+    -c commit.gpgsign=false \
+    commit -q -m "initial commit"
+  git_isolated -C "$repo" push -q -u origin main
+}
+
+# new_case [detached|attached]
+# Populates T, ORIGIN, REPO, FIX, GHLOG, HOME_DIR, OUT_FILE for an isolated case.
+new_case() {
+  local mode="${1:-attached}"
+  CASE_N=$((CASE_N + 1))
+  T="$WORKDIR/case-$CASE_N"
+  ORIGIN="$T/origin.git"
+  REPO="$T/repo"
+  FIX="$T/fix"
+  GHLOG="$T/ghlog"
+  HOME_DIR="$T/home"
+  OUT_FILE="$T/github_output"
+
+  cp -R "$WORKDIR/template" "$T"
+  mkdir -p "$FIX" "$GHLOG" "$HOME_DIR"
+  : > "$OUT_FILE"
+  git_isolated -C "$REPO" remote set-url origin "file://$ORIGIN"
+
+  if [ "$mode" = "detached" ]; then
+    git_isolated -C "$REPO" checkout -q --detach HEAD
+  fi
+}
+
+# run_open_pr [KEY=VAL overrides...]
+# Runs open-pr.sh inside $REPO with hermetic HOME, clean default inputs, fake gh
+# on PATH, and optional KEY=VAL overrides passed via env (no subshell export).
+run_open_pr() {
+  local extra_path="$WORKDIR/bin"
+  if [ "${USE_GIT_WRAPPER:-0}" = "1" ]; then
+    extra_path="$WORKDIR/gitwrap:$WORKDIR/bin"
+  fi
+  local -a env_args=(
+    "HOME=$HOME_DIR"
+    "GIT_CONFIG_NOSYSTEM=1"
+    "PATH=$extra_path:$PATH"
+    "REAL_GIT=$REAL_GIT"
+    "GH_FIXTURE=$FIX"
+    "GH_LOG_DIR=$GHLOG"
+    "GITHUB_REPOSITORY=example/repo"
+    "INPUT_TOKEN=ghs_test_ephemeral_token_0001"
+    "INPUT_BRANCH=auto/update"
+    "INPUT_BRANCH_SUFFIX="
+    "INPUT_BASE=main"
+    "INPUT_ADD_PATHS="
+    "INPUT_COMMIT_MESSAGE=chore: automated update"
+    "INPUT_TITLE=chore: automated update"
+    "INPUT_BODY=Automated PR body"
+    "INPUT_BODY_FILE="
+    "INPUT_LABELS="
+    "INPUT_DRAFT=false"
+    "INPUT_DELETE_BRANCH=false"
+    "INPUT_AUTHOR_NAME=github-actions[bot]"
+    "INPUT_AUTHOR_EMAIL=41898282+github-actions[bot]@users.noreply.github.com"
+  )
+  if [ "${UNSET_GITHUB_OUTPUT:-0}" != "1" ]; then
+    env_args+=("GITHUB_OUTPUT=$OUT_FILE")
+  fi
+  RUN_RC=0
+  (
+    cd "$REPO" || exit 99
+    unset GH_REPO GITHUB_REPOSITORY GITHUB_OUTPUT \
+      INPUT_TOKEN INPUT_BRANCH INPUT_BRANCH_SUFFIX INPUT_BASE \
+      INPUT_ADD_PATHS INPUT_COMMIT_MESSAGE INPUT_TITLE INPUT_BODY \
+      INPUT_BODY_FILE INPUT_LABELS INPUT_DRAFT INPUT_DELETE_BRANCH \
+      INPUT_AUTHOR_NAME INPUT_AUTHOR_EMAIL || true
+    if [ -n "${RECORD_SCRIPT_PID_FILE:-}" ]; then
+      # shellcheck disable=SC2016  # inner bash expands $$ and $1/$@ intentionally
+      env "${env_args[@]}" "${@+"$@"}" \
+        bash -c 'printf "%s\n" "$$" > "$1"; shift; exec bash "$@"' _ "$RECORD_SCRIPT_PID_FILE" "$SCRIPT"
+    else
+      env "${env_args[@]}" "${@+"$@"}" bash "$SCRIPT"
+    fi
+  ) >"$T/stdout" 2>"$T/stderr" || RUN_RC=$?
+}
+
+# Push a commit directly to $ORIGIN on a named branch without touching $REPO.
+seed_remote_branch() {
+  local branch="$1"
+  local file_rel="$2"
+  local content="$3"
+  local msg="${4:-seed remote branch}"
+  local tmp_clone="$T/seed-${CASE_N}-${RANDOM}"
+  git_isolated clone -q "file://$ORIGIN" "$tmp_clone" 2>/dev/null
+  git_isolated -C "$tmp_clone" checkout -q -b "$branch"
+  mkdir -p "$(dirname "$tmp_clone/$file_rel")"
+  printf '%s' "$content" > "$tmp_clone/$file_rel"
+  git_isolated -C "$tmp_clone" add -A
+  git_isolated -C "$tmp_clone" \
+    -c user.name="Seed Bot" \
+    -c user.email="seed@example.com" \
+    -c commit.gpgsign=false \
+    commit -q -m "$msg"
+  git_isolated -C "$tmp_clone" push -q origin "HEAD:refs/heads/$branch"
+  git_isolated -C "$tmp_clone" rev-parse HEAD
+}
+
+# Advance origin/main on an unrelated file and re-detach $REPO at the new tip.
+advance_origin_main() {
+  local file_rel="$1"
+  local content="$2"
+  local msg="${3:-advance main}"
+  local adv_clone="$T/adv-main-${CASE_N}-${RANDOM}"
+  git_isolated clone -q "file://$ORIGIN" "$adv_clone" 2>/dev/null
+  mkdir -p "$(dirname "$adv_clone/$file_rel")"
+  printf '%s' "$content" > "$adv_clone/$file_rel"
+  git_isolated -C "$adv_clone" add -A
+  git_isolated -C "$adv_clone" \
+    -c user.name="Main Author" \
+    -c user.email="main@example.com" \
+    -c commit.gpgsign=false \
+    commit -q -m "$msg"
+  git_isolated -C "$adv_clone" push -q origin main
+  git_isolated -C "$REPO" fetch -q origin main
+  git_isolated -C "$REPO" checkout -q --detach FETCH_HEAD
+  git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/main
+}
+
+push_used_lease() {
+  local log_file="$1" branch="$2" expected_oid="$3"
+  [ -f "$log_file" ] || return 1
+  EXPECTED_LEASE="--force-with-lease=refs/heads/${branch}:${expected_oid}" python3 -I - "$log_file" <<'PY'
+import json, os, sys
+want = os.environ["EXPECTED_LEASE"]
+pushes = [json.loads(l)["argv"] for l in open(sys.argv[1], encoding="utf-8") if json.loads(l)["subcmd"] == "push"]
+assert len(pushes) == 1 and want in pushes[0], (want, pushes)
+PY
+}
+
+install_fake_gh
+install_git_wrapper
+init_template
+
+# ===========================================================================
+# 1. Static contract checks on action.yml and open-pr.sh
+# ===========================================================================
+section "1. Static contract — action.yml and open-pr.sh"
+
+python3 - "$ACTION_YML" > "$WORKDIR/static.tsv" <<'PY' || { echo "ERROR: static check failed" >&2; exit 1; }
+import sys
+import yaml
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = yaml.safe_load(fh)
+
+
+def emit(name, cond, detail=""):
+    if cond:
+        print("PASS\t%s" % name)
+    else:
+        print("FAIL\t%s\t%s" % (name, str(detail).replace("\n", " ")))
+
+
+runs = doc.get("runs") or {}
+steps = runs.get("steps") or []
+run_steps = [s for s in steps if isinstance(s, dict) and "run" in s]
+
+emit("runs.using is composite", runs.get("using") == "composite", f"got {runs.get('using')!r}")
+emit("at least one run: step exists", len(run_steps) >= 1, f"found {len(run_steps)}")
+
+bad_expr = [
+    s.get("name", "<unnamed>")
+    for s in run_steps
+    if "${{" in str(s.get("run") or "")
+]
+emit("zero ${{ }} expressions in any run: block", len(bad_expr) == 0, f"found in: {bad_expr}")
+
+bad_shell = [
+    s.get("name", "<unnamed>")
+    for s in run_steps
+    if s.get("shell") != "bash"
+]
+emit("every run: step specifies shell: bash", len(bad_shell) == 0, f"bad shell: {bad_shell}")
+
+want_inputs = {
+    "token", "branch", "branch-suffix", "base", "add-paths", "commit-message",
+    "title", "body", "body-file", "labels", "draft", "delete-branch",
+    "author-name", "author-email",
+}
+got_inputs = set((doc.get("inputs") or {}).keys())
+emit("all 14 expected inputs declared", got_inputs == want_inputs, f"got={sorted(got_inputs)}")
+
+want_outputs = {"pull-request-number", "pull-request-url", "pull-request-operation", "branch"}
+got_outputs = set((doc.get("outputs") or {}).keys())
+emit("all 4 expected outputs declared", got_outputs == want_outputs, f"got={sorted(got_outputs)}")
+
+step_env = (run_steps[0].get("env") or {}) if run_steps else {}
+want_env_keys = {f"INPUT_{k.upper().replace('-', '_')}" for k in want_inputs} | {"ACTION_PATH"}
+emit("run step env: forwards all 14 inputs and ACTION_PATH", set(step_env.keys()) == want_env_keys, f"got={sorted(step_env.keys())}")
+PY
+
+while IFS=$'\t' read -r verdict name detail; do
+  if [ "$verdict" = "PASS" ]; then
+    ok "$name"
+  else
+    bad "$name" "$detail"
+  fi
+done < "$WORKDIR/static.tsv"
+
+if bash -n "$SCRIPT" 2>"$WORKDIR/syntax.err"; then
+  ok "bash -n open-pr.sh passes"
+else
+  bad "bash -n open-pr.sh" "$(cat "$WORKDIR/syntax.err")"
+fi
+
+# ===========================================================================
+# 2. Fail-closed input validation
+# ===========================================================================
+section "2. Fail-closed input validation (non-zero exit + zero mutations/gh calls)"
+
+new_case detached
+printf 'dirty-change\n' > "$REPO/docs/edit.txt"
+VAL_VALID_BODY="$T/valid-body.md"
+printf 'Body from file\n' > "$VAL_VALID_BODY"
+VAL_LINK_BODY="$T/link-body.md"
+ln -s "$VAL_VALID_BODY" "$VAL_LINK_BODY"
+
+assert_invalid_input() {
+  local label="$1"
+  shift
+  local head_before refs_before head_after refs_after staged_after gh_calls
+  rm -rf -- "$GHLOG"
+  mkdir -p "$GHLOG"
+  : > "$OUT_FILE"
+  head_before="$(git_isolated -C "$REPO" rev-parse HEAD)"
+  refs_before="$(git_isolated --git-dir="$ORIGIN" for-each-ref --format='%(refname) %(objectname)')"
+
+  run_open_pr "$@"
+
+  head_after="$(git_isolated -C "$REPO" rev-parse HEAD)"
+  refs_after="$(git_isolated --git-dir="$ORIGIN" for-each-ref --format='%(refname) %(objectname)')"
+  staged_after="$(git_isolated -C "$REPO" diff --cached --name-only)"
+  gh_calls="$(gh_call_count "$GHLOG" "")"
+
+  if [ "$RUN_RC" -ne 0 ] \
+    && [ "$head_before" = "$head_after" ] \
+    && [ "$refs_before" = "$refs_after" ] \
+    && [ -z "$staged_after" ] \
+    && [ "$gh_calls" = "0" ] \
+    && [ ! -s "$OUT_FILE" ]; then
+    ok "rejects ${label}"
+  else
+    bad "rejects ${label}" "rc=$RUN_RC head_same=$([ "$head_before" = "$head_after" ] && echo yes || echo no) refs_same=$([ "$refs_before" = "$refs_after" ] && echo yes || echo no) staged='$staged_after' gh_calls=$gh_calls out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
+    git_isolated -C "$REPO" reset -q "$head_before" || true
+  fi
+}
+
+assert_invalid_input "empty token" INPUT_TOKEN=""
+assert_invalid_input "multiline token (LF)" INPUT_TOKEN=$'tok-a\ntok-b'
+assert_invalid_input "multiline token (CR)" INPUT_TOKEN=$'tok-a\rtok-b'
+assert_invalid_input "empty branch" INPUT_BRANCH=""
+assert_invalid_input "branch == base (main)" INPUT_BRANCH="main" INPUT_BASE="main"
+assert_invalid_input "dash-leading branch (--force)" INPUT_BRANCH="--force"
+assert_invalid_input "refs/heads/foo branch" INPUT_BRANCH="refs/heads/foo"
+assert_invalid_input "invalid git ref branch (a..b)" INPUT_BRANCH="a..b"
+assert_invalid_input "invalid git ref branch (foo bar)" INPUT_BRANCH="foo bar"
+assert_invalid_input "invalid base (--bad)" INPUT_BASE="--bad"
+assert_invalid_input "invalid base (refs/heads/main)" INPUT_BASE="refs/heads/main"
+assert_invalid_input "empty base" INPUT_BASE=""
+assert_invalid_input "invalid branch-suffix (random)" INPUT_BRANCH_SUFFIX="random"
+assert_invalid_input "invalid draft boolean (yes)" INPUT_DRAFT="yes"
+assert_invalid_input "invalid delete-branch boolean (1)" INPUT_DELETE_BRANCH="1"
+assert_invalid_input "empty commit-message" INPUT_COMMIT_MESSAGE=""
+assert_invalid_input "whitespace-only commit-message" INPUT_COMMIT_MESSAGE="   "
+assert_invalid_input "empty title" INPUT_TITLE=""
+assert_invalid_input "multiline title" INPUT_TITLE=$'first line\nsecond line'
+assert_invalid_input "empty author-name" INPUT_AUTHOR_NAME=""
+assert_invalid_input "multiline author-name" INPUT_AUTHOR_NAME=$'bot\nextra'
+assert_invalid_input "empty author-email" INPUT_AUTHOR_EMAIL=""
+assert_invalid_input "multiline author-email" INPUT_AUTHOR_EMAIL=$'bot@example.com\nextra'
+assert_invalid_input "both body and body-file set" INPUT_BODY="inline" INPUT_BODY_FILE="$VAL_VALID_BODY"
+assert_invalid_input "body-file set to '-'" INPUT_BODY="" INPUT_BODY_FILE="-"
+assert_invalid_input "nonexistent body-file" INPUT_BODY="" INPUT_BODY_FILE="$T/does-not-exist.md"
+assert_invalid_input "symlink body-file" INPUT_BODY="" INPUT_BODY_FILE="$VAL_LINK_BODY"
+assert_invalid_input "add-paths whitespace/newline-only (V2a)" INPUT_ADD_PATHS=$'   \n\t '
+assert_invalid_input "add-paths containing -flag" INPUT_ADD_PATHS="-flag"
+assert_invalid_input "add-paths containing /etc/passwd" INPUT_ADD_PATHS="/etc/passwd"
+assert_invalid_input "add-paths containing ../escape" INPUT_ADD_PATHS="../escape"
+assert_invalid_input "add-paths containing a/../b" INPUT_ADD_PATHS="a/../b"
+assert_invalid_input "multiline add-paths with traversal on line 2" INPUT_ADD_PATHS=$'docs/edit.txt\n../escape'
+assert_invalid_input "add-paths git pathspec magic :(exclude)docs (V2b)" INPUT_ADD_PATHS=":(exclude)docs"
+assert_invalid_input "add-paths git pathspec magic :!docs (V2b)" INPUT_ADD_PATHS=":!docs"
+assert_invalid_input "add-paths git pathspec magic :(top)../escape (V2b)" INPUT_ADD_PATHS=":(top)../escape"
+assert_invalid_input "add-paths control character (V2b)" INPUT_ADD_PATHS=$'docs/edit.txt\x07'
+assert_invalid_input "labels containing -flag" INPUT_LABELS="-flag"
+assert_invalid_input "labels containing control character" INPUT_LABELS=$'auto\x07label'
+
+# ===========================================================================
+# 3. No-op & stale-PR close (delete-branch)
+# ===========================================================================
+section "3. No-op and stale-PR close (delete-branch)"
+
+# 3a. Clean working tree -> no-op
+new_case detached
+refs_before="$(git_isolated --git-dir="$ORIGIN" for-each-ref --format='%(refname) %(objectname)')"
+run_open_pr
+refs_after="$(git_isolated --git-dir="$ORIGIN" for-each-ref --format='%(refname) %(objectname)')"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && [ -z "$(read_out "$OUT_FILE" pull-request-number)" ] \
+  && [ -z "$(read_out "$OUT_FILE" pull-request-url)" ] \
+  && [ "$(read_out "$OUT_FILE" branch)" = "auto/update" ] \
+  && [ "$refs_before" = "$refs_after" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "")" = "0" ]; then
+  ok "clean tree exits 0, operation=none, zero pushes, zero gh calls"
+else
+  bad "clean tree no-op" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
+fi
+
+# 3b. Clean tree + delete-branch=true + fixed branch + same-repo open PR -> closes PR
+new_case detached
+printf '[%s]\n' "$(pr_json 42 "auto/update" "main" "Stale PR" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_DELETE_BRANCH="true"
+close_argv_ok=0
+if [ -f "$GHLOG/calls.jsonl" ] && python3 -I - "$GHLOG/calls.jsonl" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+pulls = [r for r in records if r["argv"][:4] == ["api", "--method", "GET", "repos/example/repo/pulls"]]
+assert len(pulls) == 1, pulls
+assert "head=example:auto/update" in pulls[0]["argv"], pulls[0]["argv"]
+close_calls = [r["argv"] for r in records if r["argv"][:2] == ["pr", "close"]]
+assert len(close_calls) == 1, close_calls
+argv = close_calls[0]
+assert "42" in argv and "--delete-branch" in argv, argv
+PY
+then
+  close_argv_ok=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$close_argv_ok" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "42" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/42" ] \
+  && [ "$(read_out "$OUT_FILE" branch)" = "auto/update" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ]; then
+  ok "clean tree + delete-branch=true closes same-repo open PR with --delete-branch"
+else
+  bad "delete-branch close same-repo PR" "rc=$RUN_RC close_ok=$close_argv_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 3c. Clean tree + delete-branch=true + fork open PR -> ignores fork PR
+new_case detached
+printf '[%s]\n' "$(pr_json 99 "auto/update" "main" "Fork PR" "Body" "" "fork-user/repo" "example/repo")" > "$FIX/pulls.json"
+run_open_pr INPUT_DELETE_BRANCH="true"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "api pulls")" = "1" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && [ -z "$(read_out "$OUT_FILE" pull-request-number)" ] \
+  && [ -z "$(read_out "$OUT_FILE" pull-request-url)" ]; then
+  ok "clean tree + delete-branch=true ignores fork PR"
+else
+  bad "delete-branch ignores fork PR" "rc=$RUN_RC close=$(gh_call_count "$GHLOG" "pr close") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 3d. Clean tree + delete-branch=true + branch-suffix=timestamp -> does not close PR
+new_case detached
+printf '[%s]\n' "$(pr_json 42 "auto/update" "main" "Stale PR" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_DELETE_BRANCH="true" INPUT_BRANCH_SUFFIX="timestamp"
+ts_branch="$(read_out "$OUT_FILE" branch)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "api pulls")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && printf '%s\n' "$ts_branch" | grep -qE '^auto/update-[0-9]{10,}$'; then
+  ok "clean tree + delete-branch=true + branch-suffix=timestamp skips close"
+else
+  bad "delete-branch timestamp skip" "rc=$RUN_RC gh=$(gh_call_count "$GHLOG" "") branch='$ts_branch' stderr=$(cat "$T/stderr")"
+fi
+
+# ===========================================================================
+# 4. Create PR flow (detached HEAD, ephemeral auth, labels, body-file, fallback, timestamp)
+# ===========================================================================
+section "4. Create PR flow (detached HEAD, ephemeral auth, labels, body-file, fallback, timestamp)"
+
+# 4a. Detached HEAD create + author isolation + ephemeral auth + no token persistence + draft + labels
+new_case detached
+printf 'created-content\n' > "$REPO/docs/edit.txt"
+git_isolated -C "$REPO" config http.https://github.com/.extraheader "AUTHORIZATION: basic stale"
+TEST_TOKEN="ghs_ephemeral_secret_98765"
+EXPECTED_BODY=$'Line 1: summary\n\n- item with `backticks` and $VAR\n- second item'
+EXPECTED_LABELS=$'automation\n  security  \nautomation\n\nchore'
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  GIT_AUTHOR_NAME="Ambient Wrong" \
+  GIT_AUTHOR_EMAIL="ambient@wrong.example" \
+  GIT_COMMITTER_NAME="Ambient Committer" \
+  GIT_COMMITTER_EMAIL="committer@wrong.example" \
+  INPUT_TOKEN="$TEST_TOKEN" \
+  INPUT_BRANCH="auto/create" \
+  INPUT_COMMIT_MESSAGE="feat: detached create" \
+  INPUT_TITLE="feat: detached create PR" \
+  INPUT_BODY="$EXPECTED_BODY" \
+  INPUT_LABELS="$EXPECTED_LABELS" \
+  INPUT_DRAFT="true" \
+  INPUT_AUTHOR_NAME="Release Bot" \
+  INPUT_AUTHOR_EMAIL="release-bot@example.com"
+
+pushed_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/create 2>/dev/null || true)"
+author_ident="$(git_isolated --git-dir="$ORIGIN" show -s --format='%an <%ae>|%cn <%ce>|%s' "$pushed_oid" 2>/dev/null || true)"
+pushed_file="$(git_isolated --git-dir="$ORIGIN" show "${pushed_oid}:docs/edit.txt" 2>/dev/null || true)"
+token_leaked=0
+if grep -F -q -- "$TEST_TOKEN" "$REPO/.git/config" 2>/dev/null; then
+  token_leaked=1
+fi
+if [ -f "$HOME_DIR/.gitconfig" ] && grep -F -q -- "$TEST_TOKEN" "$HOME_DIR/.gitconfig" 2>/dev/null; then
+  token_leaked=1
+fi
+
+ephemeral_auth_ok=0
+if [ -f "$T/git-args.jsonl" ] && python3 -I - "$T/git-args.jsonl" <<'PY'
+import json, sys
+pushes = [json.loads(l)["argv"] for l in open(sys.argv[1], encoding="utf-8") if json.loads(l)["subcmd"] == "push"]
+assert len(pushes) == 1, pushes
+p = pushes[0]
+c_vals = [p[i + 1] for i in range(len(p) - 1) if p[i] == "-c"]
+assert "http.https://github.com/.extraheader=" in c_vals, c_vals
+assert "credential.helper=" in c_vals, c_vals
+assert "credential.helper=!gh auth git-credential" in c_vals, c_vals
+assert c_vals.index("credential.helper=") < c_vals.index("credential.helper=!gh auth git-credential"), c_vals
+PY
+then
+  ephemeral_auth_ok=1
+fi
+
+# Exercise git's credential-helper boundary against the fake gh auth git-credential shim.
+cred_out="$(
+  printf 'protocol=https\nhost=github.com\n\n' | \
+  PATH="$WORKDIR/bin:$PATH" GH_TOKEN="$TEST_TOKEN" GH_FIXTURE="$FIX" GH_LOG_DIR="$GHLOG" \
+    git_isolated -c 'credential.helper=' -c 'credential.helper=!gh auth git-credential' credential fill 2>/dev/null || true
+)"
+cred_proto_ok=0
+if printf '%s\n' "$cred_out" | grep -F -q "password=${TEST_TOKEN}" \
+  && [ "$(gh_call_count "$GHLOG" "auth git-credential")" = "1" ]; then
+  cred_proto_ok=1
+fi
+
+create_and_labels_ok=0
+if [ -f "$GHLOG/calls.jsonl" ] && [ -f "$GHLOG/create-body.txt" ] && [ -f "$GHLOG/api-input.json" ] \
+  && EXPECTED_BODY="$EXPECTED_BODY" TEST_TOKEN="$TEST_TOKEN" python3 -I - "$GHLOG/calls.jsonl" "$GHLOG/create-body.txt" "$GHLOG/api-input.json" <<'PY'
+import json, os, sys
+
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+for rec in records:
+    assert rec["gh_token"] == os.environ["TEST_TOKEN"], rec
+    if rec["argv"][:2] != ["auth", "git-credential"]:
+        assert rec["git_terminal_prompt"] == "0", rec
+        assert rec["gh_repo"] == "example/repo", rec
+
+creates = [r["argv"] for r in records if r["argv"][:2] == ["pr", "create"]]
+assert len(creates) == 1, creates
+c = creates[0]
+assert "--base" in c and c[c.index("--base") + 1] == "main", c
+assert "--head" in c and c[c.index("--head") + 1] == "auto/create", c
+assert "--title" in c and c[c.index("--title") + 1] == "feat: detached create PR", c
+assert "--body-file" in c, c
+assert "--draft" in c, c
+
+body = open(sys.argv[2], encoding="utf-8").read()
+assert body == os.environ["EXPECTED_BODY"], (body, os.environ["EXPECTED_BODY"])
+
+apis = [r["argv"] for r in records if r["argv"][:1] == ["api"] and "POST" in r["argv"]]
+assert len(apis) == 1, apis
+a = apis[0]
+assert "--method" in a and a[a.index("--method") + 1] == "POST", a
+assert "repos/example/repo/issues/101/labels" in a, a
+assert "--input" in a, a
+
+payload = json.load(open(sys.argv[3], encoding="utf-8"))
+assert payload == {"labels": ["automation", "security", "chore"]}, payload
+PY
+then
+  create_and_labels_ok=1
+fi
+
+if [ "$RUN_RC" -eq 0 ] \
+  && [ -n "$pushed_oid" ] \
+  && [ "$author_ident" = "Release Bot <release-bot@example.com>|Release Bot <release-bot@example.com>|feat: detached create" ] \
+  && [ "$pushed_file" = "created-content" ] \
+  && [ "$token_leaked" -eq 0 ] \
+  && [ "$ephemeral_auth_ok" -eq 1 ] \
+  && [ "$cred_proto_ok" -eq 1 ] \
+  && [ "$create_and_labels_ok" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "101" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/101" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ] \
+  && [ "$(read_out "$OUT_FILE" branch)" = "auto/create" ]; then
+  ok "detached HEAD create: author override, ephemeral auth, no token leak, draft, exact body, deduped REST labels, outputs"
+else
+  bad "detached HEAD create" "rc=$RUN_RC oid=$pushed_oid ident='$author_ident' leaked=$token_leaked auth=$ephemeral_auth_ok cred=$cred_proto_ok calls_ok=$create_and_labels_ok stderr=$(cat "$T/stderr")"
+fi
+
+# 4b. body-file + gh pr view -- "$PR_URL" fallback when URL doesn't end in digits + draft=false
+new_case detached
+printf 'body-file-change\n' > "$REPO/docs/edit.txt"
+BODY_FILE="$T/custom-body.md"
+# shellcheck disable=SC2016  # literal shell metacharacters tested for byte-for-byte preservation
+printf '## Summary\n\nPreserves literal $HOME and `code`.\n' > "$BODY_FILE"
+printf 'https://github.com/example/repo/pull/non-numeric-tail/files\n' > "$FIX/pr_create.url"
+printf '{"number":77}\n' > "$FIX/pr_view.json"
+run_open_pr \
+  INPUT_BRANCH="auto/bodyfile" \
+  INPUT_BODY="" \
+  INPUT_BODY_FILE="$BODY_FILE" \
+  INPUT_DRAFT="false"
+
+fallback_ok=0
+if [ -f "$GHLOG/calls.jsonl" ] && [ -f "$GHLOG/create-body.txt" ] \
+  && cmp -s "$BODY_FILE" "$GHLOG/create-body.txt" \
+  && python3 -I - "$GHLOG/calls.jsonl" <<'PY'
+import json, sys
+calls = [json.loads(line)["argv"] for line in open(sys.argv[1], encoding="utf-8")]
+creates = [a for a in calls if a[:2] == ["pr", "create"]]
+views = [a for a in calls if a[:2] == ["pr", "view"]]
+assert len(creates) == 1 and "--draft" not in creates[0], creates
+assert len(views) == 1, views
+assert views[0] == [
+    "pr", "view", "--json", "number", "--jq", ".number", "--",
+    "https://github.com/example/repo/pull/non-numeric-tail/files",
+], views[0]
+PY
+then
+  fallback_ok=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$fallback_ok" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "77" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/non-numeric-tail/files" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "body-file preserved byte-for-byte, no --draft when false, gh pr view -- fallback extracts number"
+else
+  bad "body-file + pr view fallback" "rc=$RUN_RC fallback_ok=$fallback_ok num=$(read_out "$OUT_FILE" pull-request-number) stderr=$(cat "$T/stderr")"
+fi
+
+# 4c. branch-suffix=timestamp
+new_case detached
+printf 'timestamp-change\n' > "$REPO/docs/edit.txt"
+run_open_pr \
+  INPUT_BRANCH="chore/sync" \
+  INPUT_BRANCH_SUFFIX="timestamp"
+emitted_branch="$(read_out "$OUT_FILE" branch)"
+ts_head_ok=0
+if [ -f "$GHLOG/calls.jsonl" ] && EMITTED="$emitted_branch" python3 -I - "$GHLOG/calls.jsonl" <<'PY'
+import json, os, sys
+calls = [json.loads(line)["argv"] for line in open(sys.argv[1], encoding="utf-8")]
+creates = [a for a in calls if a[:2] == ["pr", "create"]]
+assert len(creates) == 1 and creates[0][creates[0].index("--head") + 1] == os.environ["EMITTED"], creates
+PY
+then
+  ts_head_ok=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && printf '%s\n' "$emitted_branch" | grep -qE '^chore/sync-[0-9]{10,}$' \
+  && git_isolated --git-dir="$ORIGIN" rev-parse --verify "refs/heads/$emitted_branch" >/dev/null 2>&1 \
+  && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify "refs/heads/chore/sync" >/dev/null 2>&1 \
+  && [ "$ts_head_ok" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "branch-suffix=timestamp pushes and emits <branch>-<epoch>"
+else
+  bad "branch-suffix=timestamp" "rc=$RUN_RC branch='$emitted_branch' head_ok=$ts_head_ok stderr=$(cat "$T/stderr")"
+fi
+
+# ===========================================================================
+# 5. Scoped add-paths (additions, modifications, deletions, untracked isolation, tab trimming)
+# ===========================================================================
+section "5. Scoped add-paths (additions, modifications, deletions, untracked isolation, tab trimming)"
+
+# 5a. Directory scope
+new_case detached
+printf 'added-in-docs\n' > "$REPO/docs/added.txt"
+printf 'edit-v2\n' > "$REPO/docs/edit.txt"
+rm -f "$REPO/docs/remove.txt"
+printf 'outside-dirty\n' > "$REPO/outside/tracked.txt"
+printf 'outside-untracked\n' > "$REPO/outside/untracked.txt"
+run_open_pr INPUT_BRANCH="auto/docs-dir" INPUT_ADD_PATHS="docs"
+
+scoped_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/docs-dir 2>/dev/null || true)"
+added_ok=0
+[ "$(git_isolated --git-dir="$ORIGIN" show "${scoped_oid}:docs/added.txt" 2>/dev/null || true)" = "added-in-docs" ] && added_ok=1
+edited_ok=0
+[ "$(git_isolated --git-dir="$ORIGIN" show "${scoped_oid}:docs/edit.txt" 2>/dev/null || true)" = "edit-v2" ] && edited_ok=1
+deleted_ok=0
+! git_isolated --git-dir="$ORIGIN" cat-file -e "${scoped_oid}:docs/remove.txt" 2>/dev/null && deleted_ok=1
+outside_tracked_ok=0
+[ "$(git_isolated --git-dir="$ORIGIN" show "${scoped_oid}:outside/tracked.txt" 2>/dev/null || true)" = "outside-v1" ] && outside_tracked_ok=1
+outside_untracked_absent=0
+! git_isolated --git-dir="$ORIGIN" cat-file -e "${scoped_oid}:outside/untracked.txt" 2>/dev/null && outside_untracked_absent=1
+worktree_preserved=0
+if [ "$(cat "$REPO/outside/tracked.txt")" = "outside-dirty" ] \
+  && [ -f "$REPO/outside/untracked.txt" ] \
+  && git_isolated -C "$REPO" status --porcelain | grep -q '^ M outside/tracked.txt$' \
+  && git_isolated -C "$REPO" status --porcelain | grep -q '^?? outside/untracked.txt$'; then
+  worktree_preserved=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$added_ok" -eq 1 ] && [ "$edited_ok" -eq 1 ] && [ "$deleted_ok" -eq 1 ] \
+  && [ "$outside_tracked_ok" -eq 1 ] && [ "$outside_untracked_absent" -eq 1 ] \
+  && [ "$worktree_preserved" -eq 1 ]; then
+  ok "directory add-paths commits add/mod/del inside scope and leaves outside edits/untracked untouched"
+else
+  bad "directory add-paths" "rc=$RUN_RC add=$added_ok mod=$edited_ok del=$deleted_ok out_t=$outside_tracked_ok out_u=$outside_untracked_absent wt=$worktree_preserved stderr=$(cat "$T/stderr")"
+fi
+
+# 5b. Explicit file paths with tab/space padding (V2b positive) commit edit + delete only
+new_case detached
+printf 'added-ignored\n' > "$REPO/docs/added.txt"
+printf 'edit-file-v2\n' > "$REPO/docs/edit.txt"
+rm -f "$REPO/docs/remove.txt"
+printf 'outside-dirty\n' > "$REPO/outside/tracked.txt"
+run_open_pr INPUT_BRANCH="auto/docs-files" INPUT_ADD_PATHS=$'\tdocs/edit.txt\t\n  \n\t docs/remove.txt '
+
+file_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/docs-files 2>/dev/null || true)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${file_oid}:docs/edit.txt" 2>/dev/null || true)" = "edit-file-v2" ] \
+  && ! git_isolated --git-dir="$ORIGIN" cat-file -e "${file_oid}:docs/remove.txt" 2>/dev/null \
+  && ! git_isolated --git-dir="$ORIGIN" cat-file -e "${file_oid}:docs/added.txt" 2>/dev/null \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${file_oid}:outside/tracked.txt" 2>/dev/null || true)" = "outside-v1" ]; then
+  ok "tab-padded file-level add-paths commits named edit and deletion while ignoring sibling/outside changes (V2b)"
+else
+  bad "tab-padded file-level add-paths" "rc=$RUN_RC oid=$file_oid stderr=$(cat "$T/stderr")"
+fi
+
+# 5c. Changes only outside add-paths -> no-op
+new_case detached
+printf 'outside-only\n' > "$REPO/outside/tracked.txt"
+printf 'outside-new\n' > "$REPO/outside/untracked.txt"
+run_open_pr INPUT_BRANCH="auto/docs-noop" INPUT_ADD_PATHS="docs"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/docs-noop >/dev/null 2>&1 \
+  && [ "$(gh_call_count "$GHLOG" "")" = "0" ]; then
+  ok "changes exclusively outside add-paths produce no-op"
+else
+  bad "out-of-scope no-op" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# ===========================================================================
+# 6. Idempotent update & redundant-push avoidance
+# ===========================================================================
+section "6. Idempotent update and redundant-push avoidance"
+
+# 6a. Whole-tree unchanged + CRLF body match + case-insensitive label match -> skip push/edit/labels
+new_case detached
+old_oid="$(seed_remote_branch "auto/idemp" "docs/edit.txt" $'v2-same\n')"
+printf 'v2-same\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 55 "auto/idemp" "main" "Auto sync" $'Line 1\r\nLine 2' "Automation,Security")" > "$FIX/pulls.json"
+run_open_pr \
+  INPUT_BRANCH="auto/idemp" \
+  INPUT_TITLE="Auto sync" \
+  INPUT_BODY=$'Line 1\nLine 2' \
+  INPUT_LABELS=$'automation\nsecurity'
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/idemp)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$old_oid" = "$new_oid" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "api labels")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "55" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/55" ]; then
+  ok "idempotent whole-tree (CRLF body + case-insensitive labels) skips push, edit, and labels -> operation=none"
+else
+  bad "idempotent whole-tree" "rc=$RUN_RC oid_same=$([ "$old_oid" = "$new_oid" ] && echo yes || echo no) edit=$(gh_call_count "$GHLOG" "pr edit") labels=$(gh_call_count "$GHLOG" "api labels") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6b. Path-scoped add-paths unchanged EVEN WHEN main advanced with an unrelated commit
+new_case detached
+old_oid="$(seed_remote_branch "auto/docs-idemp" "docs/edit.txt" $'gen-v2\n')"
+advance_origin_main "outside/tracked.txt" $'main-advanced\n' "advance main outside docs" >/dev/null
+printf 'gen-v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 56 "auto/docs-idemp" "main" "Docs sync" $'Docs body\r\n' "Docs")" > "$FIX/pulls.json"
+run_open_pr \
+  INPUT_BRANCH="auto/docs-idemp" \
+  INPUT_ADD_PATHS="docs" \
+  INPUT_TITLE="Docs sync" \
+  INPUT_BODY=$'Docs body\n' \
+  INPUT_LABELS="docs"
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/docs-idemp)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$old_oid" = "$new_oid" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "api labels")" = "0" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "none" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "56" ]; then
+  ok "idempotent add-paths skips push even after main advances with unrelated commit"
+else
+  bad "idempotent add-paths after main advance" "rc=$RUN_RC oid_same=$([ "$old_oid" = "$new_oid" ] && echo yes || echo no) op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6c & 6d. Content unchanged, title or body changed -> skips push, runs gh pr edit, operation=updated
+assert_metadata_only_update() {
+  local label="$1"
+  local new_title="$2"
+  local new_body="$3"
+  new_case detached
+  local prev_oid after_oid edit_ok
+  prev_oid="$(seed_remote_branch "auto/meta" "docs/edit.txt" $'v2-same\n')"
+  printf 'v2-same\n' > "$REPO/docs/edit.txt"
+  printf '[%s]\n' "$(pr_json 60 "auto/meta" "main" "Old title" "Old body" "automation")" > "$FIX/pulls.json"
+  run_open_pr \
+    INPUT_BRANCH="auto/meta" \
+    INPUT_TITLE="$new_title" \
+    INPUT_BODY="$new_body" \
+    INPUT_LABELS="automation"
+  after_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/meta)"
+  edit_ok=0
+  if [ -f "$GHLOG/calls.jsonl" ] && [ -f "$GHLOG/edit-body.txt" ] \
+    && WANT_TITLE="$new_title" WANT_BODY="$new_body" python3 -I - "$GHLOG/calls.jsonl" "$GHLOG/edit-body.txt" <<'PY'
+import json, os, sys
+calls = [json.loads(line)["argv"] for line in open(sys.argv[1], encoding="utf-8")]
+edits = [a for a in calls if a[:2] == ["pr", "edit"]]
+assert len(edits) == 1, edits
+e = edits[0]
+assert e[2] == "60", e
+assert e[e.index("--title") + 1] == os.environ["WANT_TITLE"], e
+assert open(sys.argv[2], encoding="utf-8").read() == os.environ["WANT_BODY"]
+PY
+  then
+    edit_ok=1
+  fi
+  if [ "$RUN_RC" -eq 0 ] \
+    && [ "$prev_oid" = "$after_oid" ] \
+    && [ "$edit_ok" -eq 1 ] \
+    && [ "$(gh_call_count "$GHLOG" "api labels")" = "0" ] \
+    && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+    ok "content unchanged, ${label} -> skips push, runs gh pr edit, operation=updated"
+  else
+    bad "metadata-only update (${label})" "rc=$RUN_RC oid_same=$([ "$prev_oid" = "$after_oid" ] && echo yes || echo no) edit_ok=$edit_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+  fi
+}
+
+assert_metadata_only_update "title changed" "Updated title" "Old body"
+assert_metadata_only_update "body changed" "Old title" "Updated body text"
+
+# 6e. Content unchanged, title/body unchanged, new label added -> skips push & edit, posts labels
+new_case detached
+old_oid="$(seed_remote_branch "auto/label-only" "docs/edit.txt" $'v2-same\n')"
+printf 'v2-same\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 61 "auto/label-only" "main" "Same title" "Same body" "Automation")" > "$FIX/pulls.json"
+run_open_pr \
+  INPUT_BRANCH="auto/label-only" \
+  INPUT_TITLE="Same title" \
+  INPUT_BODY="Same body" \
+  INPUT_LABELS=$'automation\nneeds-triage'
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/label-only)"
+label_payload_ok=0
+if [ -f "$GHLOG/api-input.json" ] && python3 -I - "$GHLOG/api-input.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1], encoding="utf-8")) == {"labels": ["automation", "needs-triage"]}
+PY
+then
+  label_payload_ok=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$old_oid" = "$new_oid" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "api labels")" = "1" ] \
+  && [ "$label_payload_ok" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "content unchanged, new label added -> skips push/edit, posts labels, operation=updated"
+else
+  bad "label-only update" "rc=$RUN_RC oid_same=$([ "$old_oid" = "$new_oid" ] && echo yes || echo no) edit=$(gh_call_count "$GHLOG" "pr edit") labels=$(gh_call_count "$GHLOG" "api labels") payload_ok=$label_payload_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6f. Scoped content changed + title changed -> pushes with --force-with-lease=<ref>:<old_oid> and updates metadata
+new_case detached
+old_oid="$(seed_remote_branch "auto/docs-upd" "docs/edit.txt" $'v2-old\n')"
+printf 'v3-new\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 62 "auto/docs-upd" "main" "Old docs title" "Docs body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  INPUT_BRANCH="auto/docs-upd" \
+  INPUT_ADD_PATHS="docs" \
+  INPUT_TITLE="New docs title" \
+  INPUT_BODY="Docs body"
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/docs-upd)"
+lease_arg_ok=0
+push_used_lease "$T/git-args.jsonl" "auto/docs-upd" "$old_oid" && lease_arg_ok=1
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$old_oid" != "$new_oid" ] \
+  && [ "$lease_arg_ok" -eq 1 ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${new_oid}:docs/edit.txt")" = "v3-new" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "1" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "scoped content changed pushes with --force-with-lease=ref:old_oid, updates PR metadata, operation=updated"
+else
+  bad "scoped content changed update" "rc=$RUN_RC oid_changed=$([ "$old_oid" != "$new_oid" ] && echo yes || echo no) lease_ok=$lease_arg_ok edit=$(gh_call_count "$GHLOG" "pr edit") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6f2. Scoped content changed with unchanged metadata -> pushes with lease, skips pr edit/labels, emits updated
+new_case detached
+old_oid="$(seed_remote_branch "auto/docs-code-only" "docs/edit.txt" $'v2-old\n')"
+printf 'v3-code-only\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 63 "auto/docs-code-only" "main" "Unchanged title" "Unchanged body" "docs")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  INPUT_BRANCH="auto/docs-code-only" \
+  INPUT_ADD_PATHS="docs" \
+  INPUT_TITLE="Unchanged title" \
+  INPUT_BODY="Unchanged body" \
+  INPUT_LABELS="docs"
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/docs-code-only)"
+lease_arg_ok=0
+push_used_lease "$T/git-args.jsonl" "auto/docs-code-only" "$old_oid" && lease_arg_ok=1
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$old_oid" != "$new_oid" ] \
+  && [ "$lease_arg_ok" -eq 1 ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${new_oid}:docs/edit.txt")" = "v3-code-only" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "api labels")" = "0" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "scoped content changed with unchanged metadata pushes with lease, skips edit/labels, operation=updated"
+else
+  bad "scoped content-only update" "rc=$RUN_RC oid_changed=$([ "$old_oid" != "$new_oid" ] && echo yes || echo no) lease_ok=$lease_arg_ok edit=$(gh_call_count "$GHLOG" "pr edit") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6g. Stale remote branch exists with NO open PR -> force-with-lease push + create new PR
+new_case detached
+old_oid="$(seed_remote_branch "auto/stale" "docs/edit.txt" $'stale-v2\n')"
+main_tip="$(advance_origin_main "outside/tracked.txt" $'main-v2\n' "advance main")"
+printf 'stale-v2\n' > "$REPO/docs/edit.txt"
+printf '[]\n' > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  INPUT_BRANCH="auto/stale" \
+  INPUT_TITLE="Fresh PR on stale branch"
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/stale)"
+new_parent="$(git_isolated --git-dir="$ORIGIN" rev-parse "${new_oid}^")"
+stale_lease_ok=0
+push_used_lease "$T/git-args.jsonl" "auto/stale" "$old_oid" && stale_lease_ok=1
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$old_oid" != "$new_oid" ] \
+  && [ "$new_parent" = "$main_tip" ] \
+  && [ "$stale_lease_ok" -eq 1 ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "1" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "stale remote branch with no open PR force-with-lease pushes on current main and creates PR"
+else
+  bad "stale remote branch no open PR" "rc=$RUN_RC parent_ok=$([ "$new_parent" = "$main_tip" ] && echo yes || echo no) lease_ok=$stale_lease_ok create=$(gh_call_count "$GHLOG" "pr create") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# ===========================================================================
+# 7. Security, exact ls-remote matching (V1), REST /pulls filtering (V3), and race guards
+# ===========================================================================
+section "7. Security, exact ls-remote matching (V1), REST /pulls filtering (V3), and race guards"
+
+# 7a (V1a). Suffix-spoof remote ref refs/heads/evil/refs/heads/<branch> only -> creates clean new branch
+new_case detached
+spoof_oid="$(seed_remote_branch "evil/refs/heads/auto/v1-only" "docs/edit.txt" $'spoof-content\n')"
+printf 'legit-content\n' > "$REPO/docs/edit.txt"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr INPUT_BRANCH="auto/v1-only"
+spoof_after="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/evil/refs/heads/auto/v1-only)"
+new_v1_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/v1-only 2>/dev/null || true)"
+no_lease_used=0
+if [ -f "$T/git-args.jsonl" ] && python3 -I - "$T/git-args.jsonl" <<'PY'
+import json, sys
+pushes = [json.loads(l)["argv"] for l in open(sys.argv[1], encoding="utf-8") if json.loads(l)["subcmd"] == "push"]
+assert len(pushes) == 1, pushes
+assert not any(a.startswith("--force-with-lease") for a in pushes[0]), pushes[0]
+PY
+then
+  no_lease_used=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ -n "$new_v1_oid" ] \
+  && [ "$spoof_oid" = "$spoof_after" ] \
+  && [ "$no_lease_used" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ]; then
+  ok "V1: suffix-spoof refs/heads/evil/refs/heads/<branch> ignored when exact branch absent"
+else
+  bad "V1 suffix-spoof only" "rc=$RUN_RC new_oid=$new_v1_oid spoof_intact=$([ "$spoof_oid" = "$spoof_after" ] && echo yes || echo no) no_lease=$no_lease_used stderr=$(cat "$T/stderr")"
+fi
+
+# 7b (V1b). Both spoof ref and real ref exist -> matches ONLY exact refs/heads/<branch> OID
+new_case detached
+spoof_oid="$(seed_remote_branch "evil/refs/heads/auto/v1-both" "docs/edit.txt" $'spoof-v9\n')"
+real_oid="$(seed_remote_branch "auto/v1-both" "docs/edit.txt" $'real-v2\n')"
+printf 'real-v3\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 65 "auto/v1-both" "main" "V1 both" "Body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  INPUT_BRANCH="auto/v1-both" \
+  INPUT_TITLE="V1 both" \
+  INPUT_BODY="Body"
+spoof_after="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/evil/refs/heads/auto/v1-both)"
+real_after="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/v1-both)"
+lease_real_ok=0
+push_used_lease "$T/git-args.jsonl" "auto/v1-both" "$real_oid" && lease_real_ok=1
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$spoof_oid" = "$spoof_after" ] \
+  && [ "$real_oid" != "$real_after" ] \
+  && [ "$lease_real_ok" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "V1: when spoof ref and real ref both exist, matches and leases ONLY exact refs/heads/<branch> OID"
+else
+  bad "V1 spoof + real both exist" "rc=$RUN_RC spoof_intact=$([ "$spoof_oid" = "$spoof_after" ] && echo yes || echo no) lease_real=$lease_real_ok stderr=$(cat "$T/stderr")"
+fi
+
+# 7c (V3). Server-side head=<owner>:<branch> query + ignores cross-repo, deleted-fork, wrong head/base/state
+new_case detached
+printf 'same-repo-change\n' > "$REPO/docs/edit.txt"
+{
+  printf '['
+  pr_json 99 "auto/v3-filter" "main" "Fork PR" "fork" "" "fork-user/repo" "example/repo" "open"
+  printf ','
+  pr_json 98 "auto/v3-filter" "main" "Deleted fork PR" "deleted" "" "NULL" "example/repo" "open"
+  printf ','
+  pr_json 97 "other/branch" "main" "Wrong head ref" "other" "" "example/repo" "example/repo" "open"
+  printf ','
+  pr_json 96 "auto/v3-filter" "develop" "Wrong base ref" "dev" "" "example/repo" "example/repo" "open"
+  printf ','
+  pr_json 95 "auto/v3-filter" "main" "Closed PR" "closed" "" "example/repo" "example/repo" "closed"
+  printf ']\n'
+} > "$FIX/pulls.json"
+run_open_pr \
+  INPUT_BRANCH="auto/v3-filter" \
+  INPUT_TITLE="Same-repo PR" \
+  INPUT_LABELS="automation"
+pulls_query_ok=0
+if [ -f "$GHLOG/calls.jsonl" ] && python3 -I - "$GHLOG/calls.jsonl" <<'PY'
+import json, sys
+records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+pulls = [r["argv"] for r in records if r["argv"][:4] == ["api", "--method", "GET", "repos/example/repo/pulls"]]
+assert len(pulls) == 1, pulls
+argv = pulls[0]
+assert "state=open" in argv and "base=main" in argv and "head=example:auto/v3-filter" in argv and "per_page=100" in argv, argv
+PY
+then
+  pulls_query_ok=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$pulls_query_ok" -eq 1 ] \
+  && git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/v3-filter >/dev/null 2>&1 \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "1" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "created" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "101" ] \
+  && ! grep -E -q '/issues/(95|96|97|98|99)/' "$GHLOG/calls.jsonl"; then
+  ok "V3: sends head=<owner>:<branch> and ignores fork, deleted-fork, wrong head/base, and closed PRs"
+else
+  bad "V3 pulls filtering" "rc=$RUN_RC query_ok=$pulls_query_ok create=$(gh_call_count "$GHLOG" "pr create") edit=$(gh_call_count "$GHLOG" "pr edit") stderr=$(cat "$T/stderr")"
+fi
+
+# 7d (V3). Mixed ignored PRs listed BEFORE valid same-repo PR -> selects ONLY same-repo PR #55
+new_case detached
+seed_remote_branch "auto/v3-mixed" "docs/edit.txt" $'v2-mixed\n' >/dev/null
+printf 'v2-mixed\n' > "$REPO/docs/edit.txt"
+{
+  printf '['
+  pr_json 99 "auto/v3-mixed" "main" "Fork PR" "fork" "" "fork-user/repo" "example/repo" "open"
+  printf ','
+  pr_json 98 "auto/v3-mixed" "main" "Deleted fork" "del" "" "NULL" "example/repo" "open"
+  printf ','
+  pr_json 55 "auto/v3-mixed" "main" "Old same-repo title" "Same body" "" "example/repo" "example/repo" "open"
+  printf ']\n'
+} > "$FIX/pulls.json"
+run_open_pr \
+  INPUT_BRANCH="auto/v3-mixed" \
+  INPUT_TITLE="Updated same-repo title" \
+  INPUT_BODY="Same body"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "1" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "55" ] \
+  && ! grep -E -q '"(98|99)"' "$GHLOG/calls.jsonl"; then
+  ok "V3: mixed ignored + same-repo PR list selects same-repo PR #55 and never touches #98/#99"
+else
+  bad "V3 mixed PR list" "rc=$RUN_RC create=$(gh_call_count "$GHLOG" "pr create") edit=$(gh_call_count "$GHLOG" "pr edit") num=$(read_out "$OUT_FILE" pull-request-number) stderr=$(cat "$T/stderr")"
+fi
+
+# 7e (V3). Malformed REST /pulls JSON fails closed (non-zero, zero pushes/PR writes, empty GITHUB_OUTPUT)
+assert_malformed_pulls_fails_closed() {
+  local label="$1"
+  local raw_payload="$2"
+  local mode="${3:-dirty}"
+  new_case detached
+  if [ "$mode" = "dirty" ]; then
+    printf 'change\n' > "$REPO/docs/edit.txt"
+  fi
+  printf '%s\n' "$raw_payload" > "$FIX/pulls.json"
+  local refs_before refs_after
+  refs_before="$(git_isolated --git-dir="$ORIGIN" for-each-ref --format='%(refname) %(objectname)')"
+  if [ "$mode" = "close" ]; then
+    run_open_pr INPUT_BRANCH="auto/bad-pulls" INPUT_DELETE_BRANCH="true"
+  else
+    run_open_pr INPUT_BRANCH="auto/bad-pulls"
+  fi
+  refs_after="$(git_isolated --git-dir="$ORIGIN" for-each-ref --format='%(refname) %(objectname)')"
+  if [ "$RUN_RC" -ne 0 ] \
+    && [ "$refs_before" = "$refs_after" ] \
+    && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ] \
+    && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+    && [ "$(gh_call_count "$GHLOG" "pr close")" = "0" ] \
+    && [ "$(gh_call_count "$GHLOG" "api labels")" = "0" ] \
+    && [ ! -s "$OUT_FILE" ]; then
+    ok "V3: fails closed on pulls API ${label}"
+  else
+    bad "V3 malformed pulls (${label})" "rc=$RUN_RC refs_same=$([ "$refs_before" = "$refs_after" ] && echo yes || echo no) out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
+  fi
+}
+
+assert_malformed_pulls_fails_closed "non-list JSON object (Phase 5)" '{"number":42}' dirty
+assert_malformed_pulls_fails_closed "non-dict entry in array (Phase 5)" '["not-an-object"]' dirty
+assert_malformed_pulls_fails_closed "corrupt JSON (Phase 5)" '{not-valid-json' dirty
+assert_malformed_pulls_fails_closed "non-http html_url javascript: (Phase 5)" '[{"number":42,"html_url":"javascript:alert(1)","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "non-http html_url ftp:// (Phase 5)" '[{"number":42,"html_url":"ftp://example.com/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "invalid PR number (Phase 5)" '[{"number":"42","html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":[]}]' dirty
+assert_malformed_pulls_fails_closed "invalid labels field (Phase 5)" '[{"number":42,"html_url":"https://github.com/example/repo/pull/42","state":"open","title":"t","body":"b","head":{"ref":"auto/bad-pulls","repo":{"full_name":"example/repo"}},"base":{"ref":"main","repo":{"full_name":"example/repo"}},"labels":"bad"}]' dirty
+assert_malformed_pulls_fails_closed "non-list JSON (Phase 3 delete-branch)" '{"number":42}' close
+
+# Stage a concurrent remote commit ready to push during a race trigger.
+prepare_race_pusher() {
+  local branch="$1"
+  local pusher="$T/race-pusher"
+  git_isolated clone -q "file://$ORIGIN" "$pusher" 2>/dev/null
+  git_isolated -C "$pusher" fetch -q origin "refs/heads/$branch"
+  git_isolated -C "$pusher" checkout -q -b "$branch" FETCH_HEAD
+  printf 'concurrent-winner\n' > "$pusher/docs/edit.txt"
+  git_isolated -C "$pusher" add -A
+  git_isolated -C "$pusher" \
+    -c user.name="Concurrent Pusher" \
+    -c user.email="concurrent@example.com" \
+    -c commit.gpgsign=false \
+    commit -q -m "concurrent remote update"
+  RACE_PUSHER="$pusher"
+  RACE_OID="$(git_isolated -C "$pusher" rev-parse HEAD)"
+}
+
+# 7f. Concurrent push race between ls-remote and fetch -> fails closed non-zero
+new_case detached
+seed_remote_branch "auto/race-fetch" "docs/edit.txt" $'v1-remote\n' >/dev/null
+prepare_race_pusher "auto/race-fetch"
+printf 'local-change\n' > "$REPO/docs/edit.txt"
+USE_GIT_WRAPPER=1 \
+  GIT_RACE_TRIGGER="ls-remote" \
+  GIT_RACE_SENTINEL="$T/race-fired" \
+  GIT_RACE_PUSHER="$RACE_PUSHER" \
+  GIT_RACE_BRANCH="auto/race-fetch" \
+  run_open_pr INPUT_BRANCH="auto/race-fetch"
+final_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/race-fetch)"
+if [ "$RUN_RC" -ne 0 ] \
+  && grep -F -q "moved concurrently during fetch" "$T/stderr" \
+  && [ "$final_oid" = "$RACE_OID" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "concurrent push between ls-remote and fetch fails closed without overwriting remote"
+else
+  bad "ls-remote/fetch race" "rc=$RUN_RC oid_kept=$([ "$final_oid" = "$RACE_OID" ] && echo yes || echo no) stderr=$(cat "$T/stderr")"
+fi
+
+# 7g. Concurrent push race between fetch and push (--force-with-lease mismatch) -> fails closed non-zero
+new_case detached
+seed_remote_branch "auto/race-lease" "docs/edit.txt" $'v1-remote\n' >/dev/null
+prepare_race_pusher "auto/race-lease"
+printf 'local-change\n' > "$REPO/docs/edit.txt"
+USE_GIT_WRAPPER=1 \
+  GIT_RACE_TRIGGER="fetch" \
+  GIT_RACE_SENTINEL="$T/race-fired" \
+  GIT_RACE_PUSHER="$RACE_PUSHER" \
+  GIT_RACE_BRANCH="auto/race-lease" \
+  run_open_pr INPUT_BRANCH="auto/race-lease"
+final_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/race-lease)"
+if [ "$RUN_RC" -ne 0 ] \
+  && [ "$final_oid" = "$RACE_OID" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ] \
+  && [ "$(gh_call_count "$GHLOG" "pr edit")" = "0" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "concurrent push between fetch and push fails closed via --force-with-lease"
+else
+  bad "force-with-lease race" "rc=$RUN_RC oid_kept=$([ "$final_oid" = "$RACE_OID" ] && echo yes || echo no) stderr=$(cat "$T/stderr")"
+fi
+
+# 7h. Works cleanly when GITHUB_OUTPUT is unset (create and no-op)
+new_case detached
+printf 'unset-output-change\n' > "$REPO/docs/edit.txt"
+UNSET_GITHUB_OUTPUT=1 run_open_pr INPUT_BRANCH="auto/no-gh-output"
+if [ "$RUN_RC" -eq 0 ] \
+  && git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/no-gh-output >/dev/null 2>&1 \
+  && [ "$(gh_call_count "$GHLOG" "pr create")" = "1" ]; then
+  ok "create flow works cleanly when GITHUB_OUTPUT is unset"
+else
+  bad "unset GITHUB_OUTPUT create" "rc=$RUN_RC stderr=$(cat "$T/stderr")"
+fi
+
+new_case detached
+UNSET_GITHUB_OUTPUT=1 run_open_pr INPUT_BRANCH="auto/no-gh-output-noop"
+if [ "$RUN_RC" -eq 0 ] && [ "$(gh_call_count "$GHLOG" "")" = "0" ]; then
+  ok "no-op flow works cleanly when GITHUB_OUTPUT is unset"
+else
+  bad "unset GITHUB_OUTPUT no-op" "rc=$RUN_RC stderr=$(cat "$T/stderr")"
+fi
+
+# ===========================================================================
+# 8. Repository target resolution (O1)
+# ===========================================================================
+section "8. Repository target resolution (O1: GH_REPO, origin URLs + upstream, GITHUB_REPOSITORY, fail-closed)"
+
+# Exercise resolve_repo_target via clean tree + delete-branch=true (hits pulls API without git network).
+assert_repo_resolved() {
+  local label="$1"
+  local origin_url="$2"
+  local add_upstream="$3"
+  local want_slug="$4"
+  local want_owner="$5"
+  local want_gh_repo="$6"
+  shift 6
+  new_case detached
+  if [ -n "$origin_url" ]; then
+    git_isolated -C "$REPO" remote set-url origin "$origin_url"
+  fi
+  if [ "$add_upstream" = "yes" ]; then
+    git_isolated -C "$REPO" remote add upstream "https://github.com/upstream-org/upstream-repo.git"
+  fi
+  run_open_pr INPUT_DELETE_BRANCH="true" INPUT_BRANCH="auto/o1" "$@"
+  local resolved_ok=0
+  if [ -f "$GHLOG/calls.jsonl" ] \
+    && WANT_SLUG="$want_slug" WANT_OWNER="$want_owner" WANT_GH_REPO="$want_gh_repo" \
+      python3 -I - "$GHLOG/calls.jsonl" <<'PY'
+import json, os, sys
+recs = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8")]
+pulls = [r for r in recs if r["argv"][:3] == ["api", "--method", "GET"]]
+assert len(pulls) == 1, pulls
+r = pulls[0]
+assert r["argv"][3] == f"repos/{os.environ['WANT_SLUG']}/pulls", r["argv"]
+assert f"head={os.environ['WANT_OWNER']}:auto/o1" in r["argv"], r["argv"]
+assert r["gh_repo"] == os.environ["WANT_GH_REPO"], r["gh_repo"]
+PY
+  then
+    resolved_ok=1
+  fi
+  if [ "$RUN_RC" -eq 0 ] && [ "$resolved_ok" -eq 1 ]; then
+    ok "O1: resolves ${label} -> slug=${want_slug}, GH_REPO=${want_gh_repo}"
+  else
+    bad "O1 resolve (${label})" "rc=$RUN_RC resolved_ok=$resolved_ok stderr=$(cat "$T/stderr")"
+  fi
+}
+
+assert_repo_resolved "GH_REPO owner/repo" "https://github.com/ignored/origin.git" yes \
+  "custom-org/custom-repo" "custom-org" "custom-org/custom-repo" \
+  GH_REPO="custom-org/custom-repo" GITHUB_REPOSITORY="ignored/env"
+assert_repo_resolved "GH_REPO host/owner/repo" "https://github.com/ignored/origin.git" yes \
+  "ent-org/ent-repo" "ent-org" "ghe.example.com/ent-org/ent-repo" \
+  GH_REPO="ghe.example.com/ent-org/ent-repo" GITHUB_REPOSITORY=""
+assert_repo_resolved "origin https:// URL with upstream remote" "https://github.com/https-org/https-repo.git" yes \
+  "https-org/https-repo" "https-org" "https-org/https-repo" \
+  GITHUB_REPOSITORY=""
+assert_repo_resolved "origin git@ SCP URL with upstream remote" "git@github.com:scp-org/scp-repo.git" yes \
+  "scp-org/scp-repo" "scp-org" "scp-org/scp-repo" \
+  GITHUB_REPOSITORY=""
+assert_repo_resolved "origin ssh:// URL with port and upstream remote" "ssh://git@ghe.example.com:2222/ssh-org/ssh-repo.git" yes \
+  "ssh-org/ssh-repo" "ssh-org" "ghe.example.com/ssh-org/ssh-repo" \
+  GITHUB_REPOSITORY=""
+assert_repo_resolved "GITHUB_REPOSITORY fallback (file:// origin)" "" no \
+  "fallback-org/fallback-repo" "fallback-org" "fallback-org/fallback-repo" \
+  GITHUB_REPOSITORY="fallback-org/fallback-repo"
+
+assert_repo_resolution_fails() {
+  local label="$1"
+  local origin_url="$2"
+  shift 2
+  new_case detached
+  printf 'dirty\n' > "$REPO/docs/edit.txt"
+  if [ -n "$origin_url" ]; then
+    git_isolated -C "$REPO" remote set-url origin "$origin_url"
+  fi
+  local head_before head_after
+  head_before="$(git_isolated -C "$REPO" rev-parse HEAD)"
+  run_open_pr "$@"
+  head_after="$(git_isolated -C "$REPO" rev-parse HEAD)"
+  if [ "$RUN_RC" -ne 0 ] \
+    && [ "$head_before" = "$head_after" ] \
+    && [ "$(gh_call_count "$GHLOG" "")" = "0" ] \
+    && [ ! -s "$OUT_FILE" ]; then
+    ok "O1: fails closed when ${label}"
+  else
+    bad "O1 fail-closed (${label})" "rc=$RUN_RC gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
+  fi
+}
+
+assert_repo_resolution_fails "no GH_REPO, file:// origin, and empty GITHUB_REPOSITORY" "" GITHUB_REPOSITORY=""
+assert_repo_resolution_fails "invalid GH_REPO" "" GH_REPO="not-a-valid-slug"
+assert_repo_resolution_fails "invalid GITHUB_REPOSITORY" "" GITHUB_REPOSITORY="../evil"
+assert_repo_resolution_fails "malformed origin https:// URL" "https://github.com/only-one-segment" GITHUB_REPOSITORY=""
+
+# ===========================================================================
+# 9. Error-injection coverage (V4), invalid gh pr create output (O3), and SIGTERM cleanup (O2)
+# ===========================================================================
+section "9. Error-injection coverage (V4), invalid gh pr create output (O3), and SIGTERM cleanup (O2)"
+
+assert_gh_error_fails_closed() {
+  local label="$1"
+  local fail_hook="$2"
+  local mode="$3"
+  shift 3
+  new_case detached
+  case "$mode" in
+    create)
+      printf 'err-change\n' > "$REPO/docs/edit.txt"
+      ;;
+    view)
+      printf 'err-view\n' > "$REPO/docs/edit.txt"
+      printf 'https://github.com/example/repo/pull/non-numeric/files\n' > "$FIX/pr_create.url"
+      ;;
+    edit)
+      seed_remote_branch "auto/err" "docs/edit.txt" $'v2-same\n' >/dev/null
+      printf 'v2-same\n' > "$REPO/docs/edit.txt"
+      printf '[%s]\n' "$(pr_json 70 "auto/err" "main" "Old title" "Body" "")" > "$FIX/pulls.json"
+      ;;
+    close)
+      printf '[%s]\n' "$(pr_json 71 "auto/err" "main" "Stale PR" "Body" "")" > "$FIX/pulls.json"
+      ;;
+    update-labels)
+      seed_remote_branch "auto/err" "docs/edit.txt" $'v2-same\n' >/dev/null
+      printf 'v2-same\n' > "$REPO/docs/edit.txt"
+      printf '[%s]\n' "$(pr_json 72 "auto/err" "main" "Same title" "Body" "")" > "$FIX/pulls.json"
+      ;;
+  esac
+  : > "$FIX/$fail_hook"
+  run_open_pr INPUT_BRANCH="auto/err" "$@"
+  if [ "$RUN_RC" -ne 0 ] && [ ! -s "$OUT_FILE" ]; then
+    ok "V4: ${label} exits non-zero with zero GITHUB_OUTPUT writes"
+  else
+    bad "V4 error hook (${label})" "rc=$RUN_RC out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
+  fi
+}
+
+assert_gh_error_fails_closed "pulls.fail (Phase 5)" "pulls.fail" create
+assert_gh_error_fails_closed "pulls.fail (Phase 3 delete-branch)" "pulls.fail" close INPUT_DELETE_BRANCH="true"
+assert_gh_error_fails_closed "pr_create.fail" "pr_create.fail" create
+assert_gh_error_fails_closed "pr_view.fail" "pr_view.fail" view
+assert_gh_error_fails_closed "pr_edit.fail" "pr_edit.fail" edit INPUT_TITLE="New title" INPUT_BODY="Body"
+assert_gh_error_fails_closed "pr_close.fail" "pr_close.fail" close INPUT_DELETE_BRANCH="true"
+assert_gh_error_fails_closed "labels_api.fail (on create)" "labels_api.fail" create INPUT_LABELS="automation"
+assert_gh_error_fails_closed "labels_api.fail (on update)" "labels_api.fail" update-labels INPUT_TITLE="Same title" INPUT_BODY="Body" INPUT_LABELS="automation"
+
+# O3: Empty / non-http gh pr create stdout & non-numeric gh pr view output fail closed
+assert_bad_create_output_fails() {
+  local label="$1"
+  local create_out="$2"
+  local view_json="${3-}"
+  new_case detached
+  printf 'bad-create-out\n' > "$REPO/docs/edit.txt"
+  printf '%s' "$create_out" > "$FIX/pr_create.url"
+  if [ -n "$view_json" ]; then
+    printf '%s\n' "$view_json" > "$FIX/pr_view.json"
+  fi
+  run_open_pr INPUT_BRANCH="auto/bad-create"
+  if [ "$RUN_RC" -ne 0 ] && [ ! -s "$OUT_FILE" ]; then
+    ok "O3: rejects ${label} with non-zero exit and empty GITHUB_OUTPUT"
+  else
+    bad "O3 bad create output (${label})" "rc=$RUN_RC out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
+  fi
+}
+
+assert_bad_create_output_fails "empty gh pr create stdout" ""
+assert_bad_create_output_fails "whitespace-only gh pr create stdout" $'   \n\t\n'
+assert_bad_create_output_fails "plain text gh pr create stdout" $'Created pull request #101\n'
+assert_bad_create_output_fails "ftp:// gh pr create URL" $'ftp://example.com/pull/101\n'
+assert_bad_create_output_fails "dash-leading gh pr create stdout" $'--help\n'
+assert_bad_create_output_fails "non-numeric gh pr view fallback number" $'https://github.com/example/repo/pull/slug/files\n' '{"number":"not-a-number"}'
+
+# O2: SIGTERM cleans up TMPDIR_RUN and exits 143
+new_case detached
+printf 'sigterm-change\n' > "$REPO/docs/edit.txt"
+CUSTOM_TMP="$T/custom-tmp"
+mkdir -p "$CUSTOM_TMP"
+PID_FILE="$T/script.pid"
+ln -s "$PID_FILE" "$FIX/pulls.sigterm_pid"
+RECORD_SCRIPT_PID_FILE="$PID_FILE" run_open_pr \
+  TMPDIR="$CUSTOM_TMP" \
+  INPUT_BRANCH="auto/sigterm"
+seen_tmpdir=""
+if [ -f "$GHLOG/sigterm-tmpdir.txt" ]; then
+  seen_tmpdir="$(head -n 1 "$GHLOG/sigterm-tmpdir.txt")"
+fi
+leftover_tmp="$(find "$CUSTOM_TMP" -maxdepth 1 -name 'open-pr.*' 2>/dev/null || true)"
+if [ "$RUN_RC" -eq 143 ] \
+  && [ -n "$seen_tmpdir" ] \
+  && [ ! -e "$seen_tmpdir" ] \
+  && [ -z "$leftover_tmp" ] \
+  && [ ! -s "$OUT_FILE" ]; then
+  ok "O2: SIGTERM cleans up TMPDIR_RUN (${seen_tmpdir##*/}) and exits 143"
+else
+  bad "O2 SIGTERM cleanup" "rc=$RUN_RC seen='$seen_tmpdir' exists=$([ -n "$seen_tmpdir" ] && [ -e "$seen_tmpdir" ] && echo yes || echo no) leftover='$leftover_tmp' out='$(cat "$OUT_FILE")' stderr=$(cat "$T/stderr")"
+fi
+
+echo
+echo "PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" -eq 0 ]

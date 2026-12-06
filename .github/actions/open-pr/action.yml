@@ -1,0 +1,121 @@
+name: Open Pull Request
+description: >-
+  Commit working-tree changes to a branch, push with ephemeral memory-only
+  authentication (compatible with actions/checkout persist-credentials: false),
+  and idempotently create, update, or close a GitHub pull request.
+
+inputs:
+  token:
+    description: >-
+      GitHub token with contents:write and pull-requests:write. Requested
+      labels should already exist in the repository (pull-requests:write
+      attaches existing labels; auto-creating missing labels via the issues
+      labels endpoint additionally depends on issues:write permissions).
+    required: true
+  branch:
+    description: Target head branch name for the pull request.
+    required: true
+  branch-suffix:
+    description: >-
+      Optional suffix mode appended to branch ("" or "timestamp").
+    required: false
+    default: ""
+  base:
+    description: Target base branch for the pull request.
+    required: false
+    default: "main"
+  add-paths:
+    description: >-
+      Newline-separated repository-relative paths to stage. When empty, the
+      entire working tree is staged.
+    required: false
+    default: ""
+  commit-message:
+    description: Git commit message.
+    required: true
+  title:
+    description: Pull request title (single line).
+    required: true
+  body:
+    description: >-
+      Pull request body text. Mutually exclusive with body-file.
+    required: false
+    default: ""
+  body-file:
+    description: >-
+      Path to a readable non-symlink regular file containing the pull request
+      body. Mutually exclusive with body.
+    required: false
+    default: ""
+  labels:
+    description: >-
+      Newline-separated label names to apply to the pull request. Requested
+      labels should already exist in the repository (attaching existing labels
+      uses pull-requests:write; auto-creating missing labels depends on
+      issues:write permissions).
+    required: false
+    default: ""
+  draft:
+    description: >-
+      Open newly created pull requests as drafts ("true" or "false").
+    required: false
+    default: "false"
+  delete-branch:
+    description: >-
+      When "true" and no changes remain versus base on a fixed branch
+      (branch-suffix == ""), close any open PR for head=branch and base=base
+      with --delete-branch.
+    required: false
+    default: "false"
+  author-name:
+    description: Git commit author and committer name.
+    required: false
+    default: "github-actions[bot]"
+  author-email:
+    description: Git commit author and committer email.
+    required: false
+    default: "41898282+github-actions[bot]@users.noreply.github.com"
+
+outputs:
+  pull-request-number:
+    description: >-
+      Pull request number for created, updated, closed, or unchanged open pull
+      requests; empty when no pull request was acted on.
+    value: ${{ steps.open-pr.outputs.pull-request-number }}
+  pull-request-url:
+    description: >-
+      Pull request URL for created, updated, closed, or unchanged open pull
+      requests; empty when no pull request was acted on.
+    value: ${{ steps.open-pr.outputs.pull-request-url }}
+  pull-request-operation:
+    description: Operation performed (created, updated, closed, or none).
+    value: ${{ steps.open-pr.outputs.pull-request-operation }}
+  branch:
+    description: Effective head branch name resolved or pushed.
+    value: ${{ steps.open-pr.outputs.branch }}
+
+runs:
+  using: composite
+  steps:
+    - name: Commit, push, and open pull request
+      id: open-pr
+      shell: bash
+      env:
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_BRANCH: ${{ inputs.branch }}
+        INPUT_BRANCH_SUFFIX: ${{ inputs.branch-suffix }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_ADD_PATHS: ${{ inputs.add-paths }}
+        INPUT_COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        INPUT_TITLE: ${{ inputs.title }}
+        INPUT_BODY: ${{ inputs.body }}
+        INPUT_BODY_FILE: ${{ inputs.body-file }}
+        INPUT_LABELS: ${{ inputs.labels }}
+        INPUT_DRAFT: ${{ inputs.draft }}
+        INPUT_DELETE_BRANCH: ${{ inputs.delete-branch }}
+        INPUT_AUTHOR_NAME: ${{ inputs.author-name }}
+        INPUT_AUTHOR_EMAIL: ${{ inputs.author-email }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        bash "$ACTION_PATH/open-pr.sh"
