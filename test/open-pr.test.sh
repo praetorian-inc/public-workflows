@@ -552,6 +552,12 @@ else
   bad "bash -n open-pr.sh" "$(cat "$WORKDIR/syntax.err")"
 fi
 
+if grep -F -q 'ENVIRON["REF"]' "$SCRIPT" && ! grep -E -q 'awk[[:space:]]+-v[[:space:]]+ref=' "$SCRIPT"; then
+  ok "R2-F4b: resolve_remote_head_oid passes ref via ENVIRON[\"REF\"] (no awk -v escape parsing)"
+else
+  bad "R2-F4b awk ENVIRON[REF]" "expected ENVIRON[\"REF\"] and zero awk -v ref= in open-pr.sh"
+fi
+
 # ===========================================================================
 # 2. Fail-closed input validation
 # ===========================================================================
@@ -603,6 +609,7 @@ assert_invalid_input "dash-leading branch (--force)" INPUT_BRANCH="--force"
 assert_invalid_input "refs/heads/foo branch" INPUT_BRANCH="refs/heads/foo"
 assert_invalid_input "invalid git ref branch (a..b)" INPUT_BRANCH="a..b"
 assert_invalid_input "invalid git ref branch (foo bar)" INPUT_BRANCH="foo bar"
+assert_invalid_input 'invalid git ref branch with backslash (auto/a\tb) (R2-F4b)' 'INPUT_BRANCH=auto/a\tb'
 assert_invalid_input "invalid base (--bad)" INPUT_BASE="--bad"
 assert_invalid_input "invalid base (refs/heads/main)" INPUT_BASE="refs/heads/main"
 assert_invalid_input "empty base" INPUT_BASE=""
@@ -657,10 +664,11 @@ else
   bad "clean tree no-op" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
 fi
 
-# 3b. Clean tree + delete-branch=true + fixed branch + same-repo open PR -> closes PR
+# 3b (R2-F1). Clean tree + delete-branch=true + fixed branch + same-repo open PR -> closes PR & deletes remote ref via push lease
 new_case detached
+close_oid="$(seed_remote_branch "auto/update" "docs/edit.txt" $'stale-v2\n')"
 printf '[%s]\n' "$(pr_json 42 "auto/update" "main" "Stale PR" "Body" "")" > "$FIX/pulls.json"
-run_open_pr INPUT_DELETE_BRANCH="true"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr INPUT_DELETE_BRANCH="true"
 close_argv_ok=0
 if [ -f "$GHLOG/calls.jsonl" ] && python3 -I - "$GHLOG/calls.jsonl" <<'PY'
 import json, sys
@@ -671,22 +679,80 @@ assert "head=example:auto/update" in pulls[0]["argv"], pulls[0]["argv"]
 close_calls = [r["argv"] for r in records if r["argv"][:2] == ["pr", "close"]]
 assert len(close_calls) == 1, close_calls
 argv = close_calls[0]
-assert "42" in argv and "--delete-branch" in argv, argv
+assert "42" in argv and "--delete-branch" not in argv, argv
 assert "--comment" in argv and argv[argv.index("--comment") + 1] == "Closing automatically because no changes remain relative to main.", argv
 PY
 then
   close_argv_ok=1
 fi
+close_push_ok=0
+if [ -f "$T/git-args.jsonl" ] && CLOSE_OID="$close_oid" python3 -I - "$T/git-args.jsonl" <<'PY'
+import json, os, sys
+want_lease = f"--force-with-lease=refs/heads/auto/update:{os.environ['CLOSE_OID']}"
+pushes = [json.loads(l)["argv"] for l in open(sys.argv[1], encoding="utf-8") if json.loads(l)["subcmd"] == "push"]
+assert len(pushes) == 1, pushes
+p = pushes[0]
+assert "--no-verify" in p and want_lease in p and ":refs/heads/auto/update" in p, p
+PY
+then
+  close_push_ok=1
+fi
 if [ "$RUN_RC" -eq 0 ] \
   && [ "$close_argv_ok" -eq 1 ] \
+  && [ "$close_push_ok" -eq 1 ] \
+  && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/update >/dev/null 2>&1 \
   && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
   && [ "$(read_out "$OUT_FILE" pull-request-number)" = "42" ] \
   && [ "$(read_out "$OUT_FILE" pull-request-url)" = "https://github.com/example/repo/pull/42" ] \
   && [ "$(read_out "$OUT_FILE" branch)" = "auto/update" ] \
   && [ "$(gh_call_count "$GHLOG" "pr create")" = "0" ]; then
-  ok "clean tree + delete-branch=true closes same-repo open PR with --delete-branch and expected comment"
+  ok "R2-F1: delete-branch=true closes PR without --delete-branch and deletes remote branch via --force-with-lease"
 else
-  bad "delete-branch close same-repo PR" "rc=$RUN_RC close_ok=$close_argv_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+  bad "R2-F1 delete-branch close same-repo PR" "rc=$RUN_RC close_ok=$close_argv_ok push_ok=$close_push_ok op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 3b2 (R2-F1). Both local and remote branch exist -> deletes remote branch only, preserves local branch untouched
+new_case attached
+local_branch_oid="$(git_isolated -C "$REPO" rev-parse HEAD)"
+git_isolated -C "$REPO" branch "auto/local-keep" "$local_branch_oid"
+seed_remote_branch "auto/local-keep" "docs/edit.txt" $'stale-remote\n' >/dev/null
+printf '[%s]\n' "$(pr_json 43 "auto/local-keep" "main" "Local keep PR" "Body" "")" > "$FIX/pulls.json"
+run_open_pr INPUT_BRANCH="auto/local-keep" INPUT_DELETE_BRANCH="true"
+local_after="$(git_isolated -C "$REPO" rev-parse --verify refs/heads/auto/local-keep 2>/dev/null || true)"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "1" ] \
+  && ! grep -F -q '"--delete-branch"' "$GHLOG/calls.jsonl" \
+  && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/local-keep >/dev/null 2>&1 \
+  && [ "$local_after" = "$local_branch_oid" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "43" ]; then
+  ok "R2-F1: delete-branch=true deletes remote branch on origin while leaving local branch untouched"
+else
+  bad "R2-F1 local branch preserved" "rc=$RUN_RC local_after=$local_after want=$local_branch_oid stderr=$(cat "$T/stderr")"
+fi
+
+# 3b3 (R2-F1). Open PR exists but remote branch is already absent -> closes PR cleanly without pushing
+new_case detached
+printf '[%s]\n' "$(pr_json 44 "auto/already-gone" "main" "Gone branch PR" "Body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr INPUT_BRANCH="auto/already-gone" INPUT_DELETE_BRANCH="true"
+zero_pushes=0
+if [ -f "$T/git-args.jsonl" ] && python3 -I - "$T/git-args.jsonl" <<'PY'
+import json, sys
+pushes = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if json.loads(l)["subcmd"] == "push"]
+assert len(pushes) == 0, pushes
+PY
+then
+  zero_pushes=1
+fi
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$zero_pushes" -eq 1 ] \
+  && [ "$(gh_call_count "$GHLOG" "pr close")" = "1" ] \
+  && ! grep -F -q '"--delete-branch"' "$GHLOG/calls.jsonl" \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-number)" = "44" ]; then
+  ok "R2-F1: delete-branch=true closes PR cleanly with zero pushes when remote branch is already absent"
+else
+  bad "R2-F1 remote already absent" "rc=$RUN_RC zero_pushes=$zero_pushes op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
 
 # 3c. Clean tree + delete-branch=true + fork open PR -> ignores fork PR
@@ -1034,16 +1100,19 @@ else
   bad "F5 missing add-paths" "rc=$RUN_RC op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
 
-# 5e (F5). add-paths absent everywhere + delete-branch=true + open PR + HEAD == origin/main -> closes PR
+# 5e (F5 + R2-F1). add-paths absent everywhere + delete-branch=true + open PR + HEAD == origin/main -> closes PR & deletes remote ref
 new_case detached
+seed_remote_branch "auto/f5-close" "generated/out.txt" $'old-gen\n' >/dev/null
 printf '[%s]\n' "$(pr_json 42 "auto/f5-close" "main" "Stale generated PR" "Body" "")" > "$FIX/pulls.json"
 run_open_pr INPUT_BRANCH="auto/f5-close" INPUT_ADD_PATHS="generated/" INPUT_DELETE_BRANCH="true"
 if [ "$RUN_RC" -eq 0 ] \
   && grep -F -q "skipping: generated/" "$T/stderr" \
   && [ "$(gh_call_count "$GHLOG" "pr close")" = "1" ] \
+  && ! grep -F -q '"--delete-branch"' "$GHLOG/calls.jsonl" \
+  && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify refs/heads/auto/f5-close >/dev/null 2>&1 \
   && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "closed" ] \
   && [ "$(read_out "$OUT_FILE" pull-request-number)" = "42" ]; then
-  ok "F5: missing add-paths + delete-branch=true + HEAD == origin/main closes open PR"
+  ok "F5/R2-F1: missing add-paths + delete-branch=true + HEAD == origin/main closes PR without --delete-branch and removes remote ref"
 else
   bad "F5 missing add-paths delete-branch close" "rc=$RUN_RC close=$(gh_call_count "$GHLOG" "pr close") op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
@@ -1147,6 +1216,97 @@ if [ "$RUN_RC" -eq 0 ] \
   ok "idempotent add-paths skips push even after main advances with unrelated commit"
 else
   bad "idempotent add-paths after main advance" "rc=$RUN_RC oid_same=$([ "$old_oid" = "$new_oid" ] && echo yes || echo no) op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6b2 (R2-F3). Scoped add-paths + in-scope base change (conflict) on shallow --depth=1 checkout -> rebases & pushes onto main@2
+new_case detached
+old_oid="$(seed_remote_branch "auto/r2f3-scoped" "docs/edit.txt" $'v2\n')"
+main2_oid="$(advance_origin_main "docs/edit.txt" $'v1.5\n' "main edits docs/edit.txt")"
+shallow_repo="$T/shallow-repo"
+git_isolated clone -q --depth=1 --branch main "file://$ORIGIN" "$shallow_repo" 2>/dev/null
+git_isolated -C "$shallow_repo" checkout -q --detach HEAD
+REPO="$shallow_repo"
+is_shallow="$(git_isolated -C "$REPO" rev-parse --is-shallow-repository)"
+printf 'v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 85 "auto/r2f3-scoped" "main" "Scoped rebase" "Body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  INPUT_BRANCH="auto/r2f3-scoped" \
+  INPUT_ADD_PATHS="docs/edit.txt" \
+  INPUT_TITLE="Scoped rebase" \
+  INPUT_BODY="Body"
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/r2f3-scoped)"
+new_parent="$(git_isolated --git-dir="$ORIGIN" rev-parse "${new_oid}^")"
+lease_ok=0
+push_used_lease "$T/git-args.jsonl" "auto/r2f3-scoped" "$old_oid" && lease_ok=1
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$is_shallow" = "true" ] \
+  && [ "$old_oid" != "$new_oid" ] \
+  && [ "$lease_ok" -eq 1 ] \
+  && [ "$new_parent" = "$main2_oid" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${new_oid}:docs/edit.txt")" = "v2" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "R2-F3: scoped add-paths rebases and pushes onto main@2 when main modifies in-scope file (shallow --depth=1 checkout)"
+else
+  bad "R2-F3 scoped rebase" "rc=$RUN_RC shallow=$is_shallow oid_changed=$([ "$old_oid" != "$new_oid" ] && echo yes || echo no) lease=$lease_ok parent_ok=$([ "$new_parent" = "$main2_oid" ] && echo yes || echo no) op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6b3 (R2-F3). Whole-tree tip matches, but main@2 modified in-scope file (REMOTE_OID^^{tree} != main@2^{tree}) -> rebases & pushes
+new_case detached
+old_oid="$(seed_remote_branch "auto/r2f3-whole" "docs/edit.txt" $'v2\n')"
+main2_oid="$(advance_origin_main "docs/edit.txt" $'v1.5\n' "main edits docs/edit.txt")"
+printf 'v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 86 "auto/r2f3-whole" "main" "Whole rebase" "Body" "")" > "$FIX/pulls.json"
+run_open_pr \
+  INPUT_BRANCH="auto/r2f3-whole" \
+  INPUT_TITLE="Whole rebase" \
+  INPUT_BODY="Body"
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/r2f3-whole)"
+new_parent="$(git_isolated --git-dir="$ORIGIN" rev-parse "${new_oid}^")"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$old_oid" != "$new_oid" ] \
+  && [ "$new_parent" = "$main2_oid" ] \
+  && [ "$(git_isolated --git-dir="$ORIGIN" show "${new_oid}:docs/edit.txt")" = "v2" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "R2-F3: whole-tree rebases and pushes onto main@2 when parent tree diverged despite matching tip tree"
+else
+  bad "R2-F3 whole-tree rebase" "rc=$RUN_RC oid_changed=$([ "$old_oid" != "$new_oid" ] && echo yes || echo no) parent_ok=$([ "$new_parent" = "$main2_oid" ] && echo yes || echo no) op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
+fi
+
+# 6b4 (R2-F3). Merge commit on remote PR branch whose tip tree matches -> forces clean single-parent rebase push
+new_case detached
+main1_oid="$(git_isolated -C "$REPO" rev-parse HEAD)"
+merge_clone="$T/merge-seed"
+git_isolated clone -q "file://$ORIGIN" "$merge_clone" 2>/dev/null
+git_isolated -C "$merge_clone" checkout -q -b side-branch
+printf 'side-only\n' > "$merge_clone/docs/edit.txt"
+git_isolated -C "$merge_clone" add -A
+git_isolated -C "$merge_clone" -c user.name="Seed" -c user.email="seed@example.com" -c commit.gpgsign=false commit -q -m "side commit"
+side_oid="$(git_isolated -C "$merge_clone" rev-parse HEAD)"
+git_isolated -C "$merge_clone" checkout -q main
+printf 'v2\n' > "$merge_clone/docs/edit.txt"
+git_isolated -C "$merge_clone" add -A
+merge_tree="$(git_isolated -C "$merge_clone" write-tree)"
+merge_oid="$(git_isolated -C "$merge_clone" -c user.name="Seed" -c user.email="seed@example.com" -c commit.gpgsign=false commit-tree "$merge_tree" -p "$main1_oid" -p "$side_oid" -m "synthetic merge commit")"
+git_isolated -C "$merge_clone" push -q origin "${merge_oid}:refs/heads/auto/r2f3-merge"
+had_second_parent=0
+git_isolated --git-dir="$ORIGIN" rev-parse --verify "${merge_oid}^2" >/dev/null 2>&1 && had_second_parent=1
+printf 'v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 87 "auto/r2f3-merge" "main" "Merge rebase" "Body" "")" > "$FIX/pulls.json"
+run_open_pr \
+  INPUT_BRANCH="auto/r2f3-merge" \
+  INPUT_TITLE="Merge rebase" \
+  INPUT_BODY="Body"
+new_oid="$(git_isolated --git-dir="$ORIGIN" rev-parse refs/heads/auto/r2f3-merge)"
+new_parent="$(git_isolated --git-dir="$ORIGIN" rev-parse "${new_oid}^")"
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$had_second_parent" -eq 1 ] \
+  && [ "$merge_oid" != "$new_oid" ] \
+  && ! git_isolated --git-dir="$ORIGIN" rev-parse --verify "${new_oid}^2" >/dev/null 2>&1 \
+  && [ "$new_parent" = "$main1_oid" ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "R2-F3: merge commit on remote PR branch triggers clean single-parent rebase push onto BASE_HEAD_OID"
+else
+  bad "R2-F3 merge commit rebase" "rc=$RUN_RC had_p2=$had_second_parent oid_changed=$([ "$merge_oid" != "$new_oid" ] && echo yes || echo no) parent_ok=$([ "$new_parent" = "$main1_oid" ] && echo yes || echo no) op=$(read_out "$OUT_FILE" pull-request-operation) stderr=$(cat "$T/stderr")"
 fi
 
 # 6c & 6d. Content unchanged, title or body changed -> skips push, runs gh pr edit, operation=updated
@@ -1352,6 +1512,28 @@ if [ "$RUN_RC" -eq 0 ] \
   ok "V1: when spoof ref and real ref both exist, matches and leases ONLY exact refs/heads/<branch> OID"
 else
   bad "V1 spoof + real both exist" "rc=$RUN_RC spoof_intact=$([ "$spoof_oid" = "$spoof_after" ] && echo yes || echo no) lease_real=$lease_real_ok stderr=$(cat "$T/stderr")"
+fi
+
+# 7b2 (R2-F4b). Branch name with regex/percent metacharacters resolves exact remote OID via ENVIRON["REF"]
+new_case detached
+special_branch="auto/a+b.c%20d"
+real_oid="$(seed_remote_branch "$special_branch" "docs/edit.txt" $'special-v1\n')"
+printf 'special-v2\n' > "$REPO/docs/edit.txt"
+printf '[%s]\n' "$(pr_json 66 "$special_branch" "main" "Special ref" "Body" "")" > "$FIX/pulls.json"
+USE_GIT_WRAPPER=1 GIT_ARGS_LOG="$T/git-args.jsonl" run_open_pr \
+  INPUT_BRANCH="$special_branch" \
+  INPUT_TITLE="Special ref" \
+  INPUT_BODY="Body"
+special_after="$(git_isolated --git-dir="$ORIGIN" rev-parse "refs/heads/${special_branch}")"
+lease_special_ok=0
+push_used_lease "$T/git-args.jsonl" "$special_branch" "$real_oid" && lease_special_ok=1
+if [ "$RUN_RC" -eq 0 ] \
+  && [ "$real_oid" != "$special_after" ] \
+  && [ "$lease_special_ok" -eq 1 ] \
+  && [ "$(read_out "$OUT_FILE" pull-request-operation)" = "updated" ]; then
+  ok "R2-F4b: branch with special git-valid chars (${special_branch}) resolves exact OID via ENVIRON[\"REF\"]"
+else
+  bad "R2-F4b special branch" "rc=$RUN_RC lease=$lease_special_ok stderr=$(cat "$T/stderr")"
 fi
 
 # 7c (V3). Server-side head=<owner>:<branch> query + ignores cross-repo, deleted-fork, wrong head/base/state
@@ -1595,16 +1777,22 @@ PY
   fi
 }
 
-assert_repo_resolved "GH_REPO owner/repo" "https://github.com/ignored/origin.git" yes \
+assert_repo_resolved "GH_REPO owner/repo (local file:// origin)" "" yes \
   "custom-org/custom-repo" "custom-org" "custom-org/custom-repo" \
   GH_REPO="custom-org/custom-repo" GITHUB_REPOSITORY="ignored/env"
-assert_repo_resolved "GH_REPO github.com/owner/repo normalized to owner/repo" "https://github.com/ignored/origin.git" yes \
+assert_repo_resolved "GH_REPO github.com/owner/repo normalized to owner/repo" "https://github.com/custom-org/custom-repo.git" yes \
   "custom-org/custom-repo" "custom-org" "custom-org/custom-repo" \
   GH_REPO="github.com/custom-org/custom-repo" GITHUB_REPOSITORY=""
+assert_repo_resolved "GH_REPO matching origin case-insensitively (R2-F5)" "https://github.com/origin-org/origin-repo.git" yes \
+  "Origin-Org/Origin-Repo" "Origin-Org" "Origin-Org/Origin-Repo" \
+  GH_REPO="Origin-Org/Origin-Repo" GITHUB_REPOSITORY=""
 assert_repo_resolved "origin https:// URL with upstream remote" "https://github.com/https-org/https-repo.git" yes \
   "https-org/https-repo" "https-org" "https-org/https-repo" \
   GITHUB_REPOSITORY=""
 assert_repo_resolved "origin git@ SCP URL with upstream remote" "git@github.com:scp-org/scp-repo.git" yes \
+  "scp-org/scp-repo" "scp-org" "scp-org/scp-repo" \
+  GITHUB_REPOSITORY=""
+assert_repo_resolved "origin userless SCP github.com:owner/repo (R2-F4a)" "github.com:scp-org/scp-repo.git" yes \
   "scp-org/scp-repo" "scp-org" "scp-org/scp-repo" \
   GITHUB_REPOSITORY=""
 assert_repo_resolved "origin ssh://git@github.com:22 URL with upstream remote" "ssh://git@github.com:22/ssh-org/ssh-repo.git" yes \
@@ -1645,10 +1833,54 @@ assert_repo_resolution_fails "non-github.com GH_REPO (ghe.example.com)" "" GH_RE
 assert_repo_resolution_fails "non-github.com origin https:// (even with GITHUB_REPOSITORY set)" "https://ghe.example.com/org/repo.git" GITHUB_REPOSITORY="example/repo"
 assert_repo_resolution_fails "non-github.com origin ssh://" "ssh://git@ghe.example.com:2222/org/repo.git" GITHUB_REPOSITORY="example/repo"
 assert_repo_resolution_fails "non-github.com origin git@ SCP" "git@ghe.example.com:org/repo.git" GITHUB_REPOSITORY="example/repo"
+assert_repo_resolution_fails "non-github.com userless SCP origin (R2-F4a)" "ghe.example.com:org/repo.git" GITHUB_REPOSITORY="example/repo"
+assert_repo_resolution_fails "GH_REPO disagrees with github.com origin (R2-F5)" "https://github.com/org/repo.git" GH_REPO="attacker/other"
+assert_repo_resolution_fails "GH_REPO set while origin is non-github.com (R2-F5)" "https://ghe.example.com/org/repo.git" GH_REPO="org/repo"
 assert_repo_resolution_fails "insecure origin http://github.com" "http://github.com/org/repo.git" GITHUB_REPOSITORY="example/repo"
 assert_repo_resolution_fails "insecure origin git://github.com" "git://github.com/org/repo.git" GITHUB_REPOSITORY="example/repo"
 assert_repo_resolution_fails "non-github.com GH_HOST" "" GH_HOST="ghe.example.com"
 assert_repo_resolution_fails "non-github.com GITHUB_SERVER_URL" "" GITHUB_SERVER_URL="https://ghe.example.com"
+
+# R2-F2 / R4-V1: remote.origin.pushurl, multi-URL origin, and url.*InsteadOf redirections fail closed
+assert_pushurl_or_rewrite_fails() {
+  local label="$1"
+  shift
+  new_case detached
+  printf 'dirty\n' > "$REPO/docs/edit.txt"
+  git_isolated -C "$REPO" remote set-url origin "https://github.com/org/repo.git"
+  while [ "$#" -ge 2 ]; do
+    git_isolated -C "$REPO" config --add "$1" "$2"
+    shift 2
+  done
+  local head_before head_after staged_after
+  head_before="$(git_isolated -C "$REPO" rev-parse HEAD)"
+  run_open_pr GITHUB_REPOSITORY="org/repo"
+  head_after="$(git_isolated -C "$REPO" rev-parse HEAD)"
+  staged_after="$(git_isolated -C "$REPO" diff --cached --name-only)"
+  if [ "$RUN_RC" -ne 0 ] \
+    && [ "$head_before" = "$head_after" ] \
+    && [ -z "$staged_after" ] \
+    && [ "$(gh_call_count "$GHLOG" "")" = "0" ] \
+    && [ ! -s "$OUT_FILE" ]; then
+    ok "${label}"
+  else
+    bad "${label}" "rc=$RUN_RC staged='$staged_after' gh=$(gh_call_count "$GHLOG" "") stderr=$(cat "$T/stderr")"
+  fi
+}
+
+assert_pushurl_or_rewrite_fails "R2-F2: fails closed when remote.origin.pushurl points to another github.com repo" \
+  "remote.origin.pushurl" "https://github.com/attacker/other.git"
+assert_pushurl_or_rewrite_fails "R2-F2: fails closed when remote.origin.pushurl points to non-github.com host" \
+  "remote.origin.pushurl" "https://ghe.example.com/org/repo.git"
+assert_pushurl_or_rewrite_fails "R2-F2: fails closed when url.*.pushInsteadOf redirects off github.com" \
+  "url.https://evil.example.com/.pushInsteadOf" "https://github.com/"
+assert_pushurl_or_rewrite_fails "R2-F2: fails closed when url.*.insteadOf redirects off github.com" \
+  "url.https://evil.example.com/.insteadOf" "https://github.com/"
+assert_pushurl_or_rewrite_fails "R4-V1: fails closed on multi-URL remote.origin.pushurl (valid first + second push URL)" \
+  "remote.origin.pushurl" "https://github.com/org/repo.git" \
+  "remote.origin.pushurl" "https://evil.example.com/org/repo.git"
+assert_pushurl_or_rewrite_fails "R4-V1: fails closed on multi-URL remote.origin.url (valid first + second fetch URL)" \
+  "remote.origin.url" "https://github.com/attacker/other.git"
 
 # ===========================================================================
 # 9. Error-injection coverage (V4), invalid gh pr create output (O3), and SIGTERM cleanup (O2)

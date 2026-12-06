@@ -1318,7 +1318,7 @@ jobs:
 | `body-file` | no | `""` | Path to a readable non-symlink regular file containing the PR body (mutually exclusive with `body`) |
 | `labels` | no | `""` | Newline-separated label names to apply (rejects `-*` and control characters) |
 | `draft` | no | `"false"` | Open newly created PRs as drafts (`"true"` or `"false"`) |
-| `delete-branch` | no | `"false"` | When `"true"` and no changes remain vs `base` on a fixed branch (`branch-suffix == ""`), close any open PR for `head=branch, base=base` with `--delete-branch` only when local `HEAD` matches `origin/<base>` (otherwise skips close with a warning and emits `pull-request-operation=none`) |
+| `delete-branch` | no | `"false"` | When `"true"` and no changes remain vs `base` on a fixed branch (`branch-suffix == ""`), close any open PR for `head=branch, base=base` and delete its remote branch (without modifying local branches) only when local `HEAD` matches `origin/<base>` (otherwise skips close with a warning and emits `pull-request-operation=none`) |
 | `author-name` | no | `github-actions[bot]` | Git commit author and committer name |
 | `author-email` | no | `41898282+github-actions[bot]@users.noreply.github.com` | Git commit author and committer email |
 

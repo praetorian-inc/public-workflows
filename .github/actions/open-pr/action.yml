@@ -65,8 +65,9 @@ inputs:
     description: >-
       When "true" and no changes remain versus base on a fixed branch
       (branch-suffix == ""), close any open PR for head=branch and base=base
-      with --delete-branch only when local HEAD matches origin/<base>
-      (otherwise skips close with a warning and emits pull-request-operation=none).
+      and delete its remote branch (without modifying local branches) only when
+      local HEAD matches origin/<base> (otherwise skips close with a warning
+      and emits pull-request-operation=none).
     required: false
     default: "false"
   author-name:

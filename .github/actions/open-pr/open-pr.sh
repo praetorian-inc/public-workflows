@@ -136,7 +136,7 @@ validate_repo_segment() {
   return 0
 }
 
-set_owner_repo() {
+validate_owner_repo_slug() {
   local raw="$1"
   local source="$2"
   local owner=""
@@ -154,24 +154,20 @@ set_owner_repo() {
   if ! validate_repo_segment "$owner" || ! validate_repo_segment "$repo"; then
     die "invalid owner/repo from ${source}"
   fi
-  REPO_SLUG="${owner}/${repo}"
-  REPO_OWNER="$owner"
+  printf '%s/%s' "$owner" "$repo"
 }
 
-parse_origin_path() {
+format_origin_path() {
   local path="$1"
   path="${path#/}"
   path="${path%/}"
   if [[ "$path" == *.git ]]; then
     path="${path%.git}"
   fi
-  set_owner_repo "$path" "origin remote URL"
+  validate_owner_repo_slug "$path" "origin remote URL"
 }
 
-# Deterministically resolve github.com target repository (owner/repo) from
-# GH_REPO, origin remote URL, or GITHUB_REPOSITORY. Fails closed on any
-# non-github.com host or insecure remote scheme.
-resolve_repo_target() {
+validate_host_env() {
   if [[ -n "${GH_HOST:-}" ]]; then
     if has_line_break "$GH_HOST"; then
       die "GH_HOST must be a single line"
@@ -190,107 +186,156 @@ resolve_repo_target() {
       die "unsupported GITHUB_SERVER_URL '${GITHUB_SERVER_URL}'; only https://github.com is supported"
     fi
   fi
+}
 
-  local gh_repo_val="${GH_REPO:-}"
-  unset GH_REPO
-  if [[ -n "$gh_repo_val" ]]; then
-    if has_line_break "$gh_repo_val"; then
-      die "GH_REPO must be a single line"
-    fi
-    case "$gh_repo_val" in
-      */*/*/*)
-        die "GH_REPO must be OWNER/REPO or github.com/OWNER/REPO"
-        ;;
-      */*/*)
-        local gh_host="${gh_repo_val%%/*}"
-        local gh_rest="${gh_repo_val#*/}"
-        if [[ "$(to_lower "$gh_host")" != "github.com" ]]; then
-          die "unsupported non-github.com host in GH_REPO: ${gh_host}"
+parse_gh_repo_slug() {
+  local gh_repo_val="$1"
+  if has_line_break "$gh_repo_val"; then
+    die "GH_REPO must be a single line"
+  fi
+  case "$gh_repo_val" in
+    */*/*/*)
+      die "GH_REPO must be OWNER/REPO or github.com/OWNER/REPO"
+      ;;
+    */*/*)
+      local gh_host="${gh_repo_val%%/*}"
+      local gh_rest="${gh_repo_val#*/}"
+      if [[ "$(to_lower "$gh_host")" != "github.com" ]]; then
+        die "unsupported non-github.com host in GH_REPO: ${gh_host}"
+      fi
+      validate_owner_repo_slug "$gh_rest" "GH_REPO"
+      ;;
+    */*)
+      validate_owner_repo_slug "$gh_repo_val" "GH_REPO"
+      ;;
+    *)
+      die "GH_REPO must be OWNER/REPO or github.com/OWNER/REPO"
+      ;;
+  esac
+}
+
+# Prints owner/repo for remote github.com URLs, empty for local file:// or
+# filesystem paths, and fails closed on non-github.com hosts or bad schemes.
+parse_github_origin_url() {
+  local url="$1"
+  if [[ -z "$url" ]]; then
+    return 0
+  fi
+  if has_line_break "$url"; then
+    die "origin remote URL must be a single line"
+  fi
+  if [[ "$url" == *://* ]]; then
+    local scheme=""
+    scheme="$(to_lower "${url%%://*}")"
+    case "$scheme" in
+      https|ssh)
+        local rest="${url#*://}"
+        case "$rest" in
+          */*) ;;
+          *) die "invalid origin remote URL: missing repository path" ;;
+        esac
+        local authority="${rest%%/*}"
+        local path="${rest#*/}"
+        local hostport="${authority##*@}"
+        local host="$hostport"
+        local port=""
+        if [[ "$hostport" == *:* ]]; then
+          host="${hostport%%:*}"
+          port="${hostport#*:}"
+          case "$port" in
+            ''|*[!0-9]*) die "invalid port in origin remote URL: ${port}" ;;
+          esac
         fi
-        set_owner_repo "$gh_rest" "GH_REPO"
+        if [[ "$(to_lower "$host")" != "github.com" ]]; then
+          die "unsupported non-github.com origin host: ${host}"
+        fi
+        format_origin_path "$path"
         return 0
         ;;
-      */*)
-        set_owner_repo "$gh_repo_val" "GH_REPO"
+      file)
         return 0
         ;;
-      *)
-        die "GH_REPO must be OWNER/REPO or github.com/OWNER/REPO"
+      http|git|*)
+        die "unsupported origin URL scheme; use https://github.com/..."
         ;;
     esac
   fi
 
-  local origin_url=""
-  origin_url="$(git_safe remote get-url origin 2>/dev/null || true)"
-  if [[ -n "$origin_url" ]]; then
-    if has_line_break "$origin_url"; then
-      die "origin remote URL must be a single line"
-    fi
-    if [[ "$origin_url" == *://* ]]; then
-      local scheme=""
-      scheme="$(to_lower "${origin_url%%://*}")"
-      case "$scheme" in
-        https|ssh)
-          local rest="${origin_url#*://}"
-          case "$rest" in
-            */*) ;;
-            *) die "invalid origin remote URL: missing repository path" ;;
-          esac
-          local authority="${rest%%/*}"
-          local path="${rest#*/}"
-          local hostport="${authority##*@}"
-          local host="$hostport"
-          local port=""
-          if [[ "$hostport" == *:* ]]; then
-            host="${hostport%%:*}"
-            port="${hostport#*:}"
-            case "$port" in
-              ''|*[!0-9]*) die "invalid port in origin remote URL: ${port}" ;;
-            esac
-          fi
-          if [[ "$(to_lower "$host")" != "github.com" ]]; then
-            die "unsupported non-github.com origin host: ${host}"
-          fi
-          parse_origin_path "$path"
-          return 0
-          ;;
-        http|git)
-          die "unsupported origin URL scheme; use https://github.com/..."
-          ;;
-        file)
-          # Local bare-repo remote (e.g. unit tests); fall through to GITHUB_REPOSITORY.
-          ;;
-        *)
-          die "unsupported origin URL scheme; use https://github.com/..."
-          ;;
-      esac
-    elif [[ "$origin_url" == *:* ]]; then
-      local left="${origin_url%%:*}"
-      local right="${origin_url#*:}"
-      if [[ "$left" != */* ]]; then
-        case "$left" in
-          *@*)
-            local user="${left%%@*}"
-            local host="${left#*@}"
-            if [[ -z "$user" || "$host" == *@* ]]; then
-              die "invalid SCP-style origin remote URL"
-            fi
-            if [[ "$(to_lower "$host")" != "github.com" ]]; then
-              die "unsupported non-github.com origin host: ${host}"
-            fi
-            parse_origin_path "$right"
-            return 0
-            ;;
-        esac
+  # SCP-style remote URL: both user@host:path and userless host:path
+  # (colon present before any slash).
+  if [[ "$url" == *:* ]]; then
+    local left="${url%%:*}"
+    local right="${url#*:}"
+    if [[ "$left" != */* ]]; then
+      local host="$left"
+      if [[ "$left" == *@* ]]; then
+        local user="${left%%@*}"
+        host="${left#*@}"
+        if [[ -z "$user" || "$host" == *@* ]]; then
+          die "invalid SCP-style origin remote URL"
+        fi
       fi
+      if [[ "$(to_lower "$host")" != "github.com" ]]; then
+        die "unsupported non-github.com origin host: ${host}"
+      fi
+      format_origin_path "$right"
+      return 0
     fi
+  fi
+}
+
+# Deterministically resolve github.com target repository (owner/repo):
+# validate both origin fetch and push URLs first, enforce consistency with
+# GH_REPO if set, and fall back to GITHUB_REPOSITORY only for local origins.
+resolve_repo_target() {
+  validate_host_env
+
+  local fetch_url=""
+  local push_url=""
+  local origin_fetch_slug=""
+  local origin_push_slug=""
+  local origin_slug=""
+
+  fetch_url="$(git_safe remote get-url --all origin 2>/dev/null || true)"
+  push_url="$(git_safe remote get-url --push --all origin 2>/dev/null || true)"
+  origin_fetch_slug="$(parse_github_origin_url "$fetch_url")"
+  origin_push_slug="$(parse_github_origin_url "$push_url")"
+
+  if [[ -n "$origin_fetch_slug" || -n "$origin_push_slug" ]]; then
+    if [[ -z "$origin_fetch_slug" || -z "$origin_push_slug" ]]; then
+      die "origin fetch and push URLs disagree"
+    fi
+    if [[ "$(to_lower "$origin_fetch_slug")" != "$(to_lower "$origin_push_slug")" ]]; then
+      die "origin fetch and push URLs disagree (${origin_fetch_slug} vs ${origin_push_slug})"
+    fi
+    origin_slug="$origin_fetch_slug"
+  fi
+
+  local gh_repo_val="${GH_REPO:-}"
+  unset GH_REPO
+  if [[ -n "$gh_repo_val" ]]; then
+    local gh_repo_slug=""
+    gh_repo_slug="$(parse_gh_repo_slug "$gh_repo_val")"
+    if [[ -n "$origin_slug" && "$(to_lower "$gh_repo_slug")" != "$(to_lower "$origin_slug")" ]]; then
+      die "GH_REPO (${gh_repo_slug}) does not match origin repository (${origin_slug})"
+    fi
+    REPO_SLUG="$gh_repo_slug"
+    REPO_OWNER="${gh_repo_slug%%/*}"
+    return 0
+  fi
+
+  if [[ -n "$origin_slug" ]]; then
+    REPO_SLUG="$origin_slug"
+    REPO_OWNER="${origin_slug%%/*}"
+    return 0
   fi
 
   if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
     if has_line_break "$GITHUB_REPOSITORY"; then
       die "GITHUB_REPOSITORY must be a single line"
     fi
-    set_owner_repo "$GITHUB_REPOSITORY" "GITHUB_REPOSITORY"
+    REPO_SLUG="$(validate_owner_repo_slug "$GITHUB_REPOSITORY" "GITHUB_REPOSITORY")"
+    REPO_OWNER="${REPO_SLUG%%/*}"
     return 0
   fi
 
@@ -303,7 +348,7 @@ resolve_remote_head_oid() {
   local oid=""
   remote_raw="$(git_net ls-remote --heads origin "refs/heads/${ref}")"
   if [[ -n "$remote_raw" ]]; then
-    oid="$(printf '%s\n' "$remote_raw" | awk -v ref="refs/heads/${ref}" '$2 == ref { print $1 }')"
+    oid="$(printf '%s\n' "$remote_raw" | REF="refs/heads/${ref}" awk '$2 == ENVIRON["REF"] { print $1 }')"
   fi
   if [[ -z "$oid" ]]; then
     return 0
@@ -625,8 +670,12 @@ if (( staged_diff_rc == 0 )); then
         emit_outputs "none" "$OPEN_PR_NUM" "$OPEN_PR_URL" "$BRANCH"
         exit 0
       fi
-      gh_cmd pr close "$OPEN_PR_NUM" --delete-branch \
+      gh_cmd pr close "$OPEN_PR_NUM" \
         --comment "Closing automatically because no changes remain relative to ${BASE}."
+      CLOSE_REMOTE_OID="$(resolve_remote_head_oid "$BRANCH")"
+      if [[ -n "$CLOSE_REMOTE_OID" ]]; then
+        git_net push --no-verify --force-with-lease="refs/heads/${BRANCH}:${CLOSE_REMOTE_OID}" origin ":refs/heads/${BRANCH}"
+      fi
       emit_outputs "closed" "$OPEN_PR_NUM" "$OPEN_PR_URL" "$BRANCH"
       exit 0
     fi
@@ -662,7 +711,7 @@ REMOTE_EXISTS=false
 REMOTE_OID="$(resolve_remote_head_oid "$BRANCH")"
 if [[ -n "$REMOTE_OID" ]]; then
   REMOTE_EXISTS=true
-  git_net fetch --no-tags --depth=1 origin "refs/heads/$BRANCH"
+  git_net fetch --no-tags --depth=2 origin "refs/heads/$BRANCH"
   fetched_oid="$(git_safe rev-parse FETCH_HEAD)"
   if [[ "$fetched_oid" != "$REMOTE_OID" ]]; then
     die "remote branch refs/heads/${BRANCH} moved concurrently during fetch (expected ${REMOTE_OID}, fetched ${fetched_oid})"
@@ -671,17 +720,29 @@ fi
 
 NEED_PUSH=true
 if [[ "$REMOTE_EXISTS" == "true" && -n "$OPEN_PR_NUM" ]]; then
-  if (( ${#PATHS[@]} > 0 )); then
-    remote_diff_rc=0
-    git_safe diff-tree --quiet -r "$REMOTE_OID" "$COMMIT_OID" -- "${PATHS[@]}" || remote_diff_rc=$?
-    if (( remote_diff_rc == 0 )); then
-      NEED_PUSH=false
-    elif (( remote_diff_rc > 1 )); then
-      die "git diff-tree against remote branch failed (exit ${remote_diff_rc})"
-    fi
-  else
-    if [[ "$(git_safe rev-parse "${REMOTE_OID}^{tree}")" == "$TREE_OID" ]]; then
-      NEED_PUSH=false
+  REMOTE_PARENT="$(git_safe rev-parse --verify "${REMOTE_OID}^" 2>/dev/null || true)"
+  if [[ -n "$REMOTE_PARENT" ]] && ! git_safe rev-parse --verify "${REMOTE_OID}^2" >/dev/null 2>&1; then
+    if (( ${#PATHS[@]} > 0 )); then
+      remote_diff_rc=0
+      git_safe diff-tree --quiet -r "$REMOTE_OID" "$COMMIT_OID" -- "${PATHS[@]}" || remote_diff_rc=$?
+      if (( remote_diff_rc > 1 )); then
+        die "git diff-tree against remote branch failed (exit ${remote_diff_rc})"
+      fi
+      if (( remote_diff_rc == 0 )); then
+        base_diff_rc=0
+        git_safe diff-tree --quiet -r "$REMOTE_PARENT" "$BASE_HEAD_OID" -- "${PATHS[@]}" || base_diff_rc=$?
+        if (( base_diff_rc > 1 )); then
+          die "git diff-tree against remote branch parent failed (exit ${base_diff_rc})"
+        fi
+        if (( base_diff_rc == 0 )); then
+          NEED_PUSH=false
+        fi
+      fi
+    else
+      if [[ "$(git_safe rev-parse "${REMOTE_OID}^{tree}")" == "$TREE_OID" ]] \
+        && [[ "$(git_safe rev-parse "${REMOTE_PARENT}^{tree}")" == "$(git_safe rev-parse "${BASE_HEAD_OID}^{tree}")" ]]; then
+        NEED_PUSH=false
+      fi
     fi
   fi
 fi
