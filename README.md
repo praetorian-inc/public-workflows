@@ -724,11 +724,11 @@ Fails a pull request in a repository whose Dependabot updates wait fewer than 7 
 
 **Rules:**
 
-- **Every `updates` entry** sets `cooldown.default-days` to a whole number of 7 or more.
+- **Every `updates` entry** sets `cooldown.default-days` to a whole number of 7 or more. Any `semver-major-days`, `semver-minor-days` or `semver-patch-days` it sets is also a whole number of 7 or more, because each replaces `default-days` for its update type.
 - **A repository with workflow files** has a Dependabot file. A workflow file is a regular file named `*.yml` or `*.yaml` directly in `.github/workflows`. Other files and subdirectories do not count.
 - **Neither:** a repository with no workflow files and no Dependabot file passes. The check reports success, not skipped.
 
-**Fixing a failure:** each failing entry gets an error on its own line that names its position in `updates`. Add `cooldown:` with `default-days: 7` to that entry. With no Dependabot file, add `.github/dependabot.yml` with `version: 2` and an `updates:` list that holds the entry from [Reference `.github/dependabot.yml` block](#reference-githubdependabotyml-block). A file the check cannot read also fails: it needs valid YAML of that shape.
+**Fixing a failure:** each failing entry gets an error on its own line that names its position in `updates`. Give that entry `cooldown:` with `default-days: 7`, and raise or remove any semver key under 7. With no Dependabot file, add `.github/dependabot.yml` with `version: 2` and an `updates:` list that holds the entry from [Reference `.github/dependabot.yml` block](#reference-githubdependabotyml-block). A file the check cannot read also fails: it needs valid YAML of that shape.
 
 **Ruleset settings:** this workflow creates no ruleset. Target the default branch of every repository (`~DEFAULT_BRANCH`), and pin the ruleset to a commit SHA. Start it in Evaluate mode, and make it Active only after reading the results. Set `bypass_actors` as the `linear-id-org-gate.yml` section says.
 

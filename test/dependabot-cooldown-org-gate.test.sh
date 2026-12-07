@@ -89,15 +89,19 @@ E=$'\n  - package-ecosystem: "npm"\n    directory: "/"'
 C=$'\n    cooldown:'
 D6="$C"$'\n      default-days: 6'
 D7="$C"$'\n      default-days: 7'
+S=$'\n      semver-'
 AT3='::error file=.github/dependabot.yml,line=3::Entry 1 of updates (line 3)'
 LINK='README.md#reference-githubdependabotyml-block'
 NOFILE='::error::This repository has workflow files and no .github/dependabot.yml.'
+UNREAD='::error file=.github/dependabot.yml::Could not read the update entries in this file.'
 
 t "the README reference block passes" 0 ci.yml dependabot.yml "$(cat "$WORKDIR/reference.yml")" ""
 t "no cooldown fails, naming file, line, fix and README section" 1 ci.yml dependabot.yml "$H$E" \
   "$AT3${NL}'cooldown:'${NL}'default-days: 7'${NL}$LINK"
 t "default-days: 6 fails" 1 ci.yml dependabot.yml "$H$E$D6" "$AT3"
-t "cooldown with no default-days fails" 1 ci.yml dependabot.yml "$H$E$C"$'\n      semver-major-days: 30' "$AT3"
+t "cooldown with no default-days fails" 1 ci.yml dependabot.yml "$H$E$C${S}major-days: 30" "$AT3"
+t "a semver key under 7 fails; an entry whose semver keys are 7 or more is not named" 1 ci.yml dependabot.yml \
+  "$H$E$D7${S}patch-days: 3$E$D7${S}major-days: 30${S}minor-days: 7" "$AT3" "line=8"
 t "a quoted default-days: \"7\" fails with the entry message" 1 ci.yml dependabot.yml \
   "$H$E$C"$'\n      default-days: "7"' "$AT3"
 t "three entries, two failing, below comments and ---: both real lines named, not the passing one" 1 ci.yml \
@@ -110,8 +114,8 @@ t "a workflow file spelled .yaml and no Dependabot file fails" 1 ci.yaml "" "" "
 t "no Dependabot file and no .github/workflows passes" 0 "" "" "" ""
 t "no Dependabot file, only README.md and sub/x.yml under workflows, passes" 0 "README.md sub/x.yml" "" "" ""
 t "no workflow files and a failing Dependabot file fails" 1 "" dependabot.yml "$H$E" "$AT3"
-t "a Dependabot file that is not valid YAML fails" 1 ci.yml dependabot.yml "updates: [" \
-  "::error file=.github/dependabot.yml::Could not read the update entries in this file."
+t "a Dependabot file that is not valid YAML fails" 1 ci.yml dependabot.yml "updates: [" "$UNREAD"
+t "a Dependabot file holding only version: 2 fails" 1 ci.yml dependabot.yml "version: 2" "$UNREAD"
 
 printf '\n  passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

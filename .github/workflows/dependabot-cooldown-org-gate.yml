@@ -34,12 +34,17 @@ jobs:
         id: check
         run: |
           reference='https://github.com/praetorian-inc/public-workflows/blob/main/README.md#reference-githubdependabotyml-block'
+          entries='.updates[] | [line, (
+            [.cooldown | (.default-days, (.[] | select(key | test("^semver-(major|minor|patch)-days$"))))]
+            | (length > 0 and all_c(tag == "!!int" and . >= 7))
+          )] | @tsv'
           found=0
           failed=0
           for file in .github/dependabot.yml .github/dependabot.yaml; do
             [ -f "$file" ] || continue
             found=1
-            if ! rows=$(yq --header-preprocess=false '.updates[] | [line, (.cooldown.default-days | tag) == "!!int" and .cooldown.default-days >= 7] | @tsv' "$file" 2>/dev/null); then
+            if ! yq -e '.updates | tag == "!!seq"' "$file" >/dev/null 2>&1 ||
+              ! rows=$(yq --header-preprocess=false "$entries" "$file" 2>/dev/null); then
               echo "::error file=${file}::Could not read the update entries in this file. It needs valid YAML with 'version: 2' and an 'updates:' list that holds the entries. Reference block: ${reference}"
               exit 1
             fi
@@ -48,7 +53,7 @@ jobs:
             while read -r line ok; do
               entry=$((entry + 1))
               if [ "$ok" != true ]; then
-                echo "::error file=${file},line=${line}::Entry ${entry} of updates (line ${line}) has no cooldown default-days of 7 or more. Add 'cooldown:' with 'default-days: 7' to it. Reference block: ${reference}"
+                echo "::error file=${file},line=${line}::Entry ${entry} of updates (line ${line}) needs 'cooldown:' with 'default-days: 7' or more, and 7 or more in any 'semver-major-days', 'semver-minor-days' or 'semver-patch-days' it sets. Reference block: ${reference}"
                 failed=1
               fi
             done <<<"$rows"
