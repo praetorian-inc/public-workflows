@@ -718,6 +718,20 @@ Do not add admins to `bypass_actors`. Add the `praetorian-ci-version-bumper` app
 
 A ruleset workflow ignores `types` and does not run on `edited`. After adding the issue id, close and reopen the pull request, or push a commit. Target `~DEFAULT_BRANCH` only, and pin the ruleset to a commit SHA.
 
+### `dependabot-cooldown-org-gate.yml` — org ruleset workflow (ENG-12231)
+
+Fails a pull request in a repository whose Dependabot updates wait fewer than 7 days, or that has workflow files and no Dependabot file. It checks `.github/dependabot.yml` and `.github/dependabot.yaml`, each one that exists.
+
+**Rules:**
+
+- **Every `updates` entry** sets `cooldown.default-days` to a whole number of 7 or more.
+- **A repository with workflow files** has a Dependabot file. A workflow file is a regular file named `*.yml` or `*.yaml` directly in `.github/workflows`. Other files and subdirectories do not count.
+- **Neither:** a repository with no workflow files and no Dependabot file passes. The check reports success, not skipped.
+
+**Fixing a failure:** each failing entry gets an error on its own line that names its position in `updates`. Add `cooldown:` with `default-days: 7` to that entry. With no Dependabot file, add `.github/dependabot.yml` with `version: 2` and an `updates:` list that holds the entry from [Reference `.github/dependabot.yml` block](#reference-githubdependabotyml-block). A file the check cannot read also fails: it needs valid YAML of that shape.
+
+**Ruleset settings:** this workflow creates no ruleset. Target the default branch of every repository (`~DEFAULT_BRANCH`), and pin the ruleset to a commit SHA. Start it in Evaluate mode, and make it Active only after reading the results. Set `bypass_actors` as the `linear-id-org-gate.yml` section says.
+
 ### `agents-md-drift.yml` — instruction-file drift detection (AGENTS.md / CLAUDE.md)
 
 Detects when a PR's code changes may have made instruction-file documentation stale. Instruction files are `AGENTS.md` and `CLAUDE.md`: converted repos are AGENTS.md-canonical and leave a one-line `@AGENTS.md` import pointer behind in `CLAUDE.md`, while unconverted repos keep their content in `CLAUDE.md`. A pointer stub with a sibling `AGENTS.md` is resolved to that sibling, so the semantic check reads the file that actually carries the content; a stub with no sibling (a broken conversion) is conservatively kept. **Two-phase design:** a zero-cost shell pre-filter determines which instruction files are relevant to the PR's code changes, then Claude (Haiku) runs a read-only semantic check only when needed. The pre-filter skips the LLM job entirely when no instruction file exists, the PR is docs/config-only, changed files have no instruction-file ancestor in the directory tree, or the author is a bot. When a PR changes code and also edits an applicable instruction file, semantic analysis still runs to evaluate whether that edit adequately reflects the code change. Same-repo-only (fork PRs blocked); draft PRs skipped.

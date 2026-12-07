@@ -1,0 +1,71 @@
+name: Dependabot cooldown required
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  # No trigger filter and no `if:`, so nothing in a pull request can skip the check.
+  dependabot-cooldown:
+    name: Dependabot cooldown
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@8d3c67de8e2fe68ef647c8db1e6a09f647780f40  # v2.19.0
+        with:
+          egress-policy: audit
+          disable-sudo-and-containers: true
+
+      - name: Checkout .github
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+
+      # Prints fixed text and numbers only: a string from the author's file could carry a workflow command.
+      # --header-preprocess=false keeps yq's line numbers true when the file starts with comments or `---`.
+      - name: Check every Dependabot update entry waits 7 days
+        id: check
+        run: |
+          reference='https://github.com/praetorian-inc/public-workflows/blob/main/README.md#reference-githubdependabotyml-block'
+          found=0
+          failed=0
+          for file in .github/dependabot.yml .github/dependabot.yaml; do
+            [ -f "$file" ] || continue
+            found=1
+            if ! rows=$(yq --header-preprocess=false '.updates[] | [line, (.cooldown.default-days | tag) == "!!int" and .cooldown.default-days >= 7] | @tsv' "$file" 2>/dev/null); then
+              echo "::error file=${file}::Could not read the update entries in this file. It needs valid YAML with 'version: 2' and an 'updates:' list that holds the entries. Reference block: ${reference}"
+              exit 1
+            fi
+            [ -n "$rows" ] || continue
+            entry=0
+            while read -r line ok; do
+              entry=$((entry + 1))
+              if [ "$ok" != true ]; then
+                echo "::error file=${file},line=${line}::Entry ${entry} of updates (line ${line}) has no cooldown default-days of 7 or more. Add 'cooldown:' with 'default-days: 7' to it. Reference block: ${reference}"
+                failed=1
+              fi
+            done <<<"$rows"
+          done
+
+          if [ "$found" = 1 ]; then
+            if [ "$failed" = 0 ]; then
+              echo "Every Dependabot update entry waits 7 days or more."
+            fi
+            exit "$failed"
+          fi
+          workflows=""
+          if [ -d .github/workflows ]; then
+            workflows=$(find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \))
+          fi
+          if [ -n "$workflows" ]; then
+            echo "::error::This repository has workflow files and no .github/dependabot.yml. Add one with 'version: 2' and an 'updates:' list that holds the entry from the reference block: ${reference}"
+            exit 1
+          fi
+          echo "No workflow files and no Dependabot file. Nothing to check."
