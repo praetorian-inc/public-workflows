@@ -244,6 +244,7 @@ jobs:
 
     outputs:
       review_output: ${{ steps.sanitize.outputs.review }}
+      review_head_sha: ${{ steps.context.outputs.head_sha }}
       empty_scope: ${{ steps.context.outputs.empty_scope }}
       failure_kind: ${{ steps.failclass.outputs.kind }}
       started: ${{ steps.started.outputs.started }}
@@ -289,6 +290,8 @@ jobs:
           REVIEW_EXCLUDE_PATHSPECS: ${{ inputs.review_exclude_pathspecs }}
         run: |
           set -euo pipefail
+          head_sha="$(git rev-parse --verify HEAD^2)"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           rm -rf .grok-review
           mkdir -p .grok-review
           EXCLUDES=()
@@ -721,6 +724,7 @@ jobs:
         if: ${{ needs.grok-review.result == 'success' && needs.grok-review.outputs.review_output != '' }}
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         env:
+          REVIEW_HEAD_SHA: ${{ needs.grok-review.outputs.review_head_sha }}
           GROK_REVIEW: ${{ needs.grok-review.outputs.review_output }}
           GROK_MODEL: ${{ inputs.model }}
         with:
@@ -730,10 +734,16 @@ jobs:
               console.log('No review message to post — skipping.');
               return;
             }
-            await github.rest.pulls.createReview({
+            const commitId = (process.env.REVIEW_HEAD_SHA || '').trim();
+            if (!/^[0-9a-f]{40}$/i.test(commitId)) {
+              core.setFailed('Missing or invalid review_head_sha — refusing to post unpinned PR review.');
+              return;
+            }
+            const { data: review } = await github.rest.pulls.createReview({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.payload.pull_request.number,
+              commit_id: commitId,
               body: [
                 '## Grok Review',
                 '',
@@ -744,6 +754,18 @@ jobs:
               ].join('\n'),
               event: 'COMMENT',
             });
+            if (!Number.isSafeInteger(review.id) || review.id <= 0 || review.commit_id !== commitId) {
+              core.setFailed('GitHub returned an unexpected review ID or commit.');
+              return;
+            }
+            core.notice(JSON.stringify({
+              reviewer: 'grok',
+              pull_number: context.payload.pull_request.number,
+              head_sha: review.commit_id,
+              run_id: process.env.GITHUB_RUN_ID,
+              run_attempt: process.env.GITHUB_RUN_ATTEMPT,
+              review_id: review.id,
+            }), { title: 'review-publication-v1' });
 
       - name: Post empty-scope skip notice
         if: ${{ needs.grok-review.result == 'success' && needs.grok-review.outputs.empty_scope == 'true' }}

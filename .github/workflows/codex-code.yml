@@ -233,6 +233,7 @@ jobs:
 
     outputs:
       final_message: ${{ steps.run_codex.outputs.final-message }}
+      review_head_sha: ${{ steps.context.outputs.head_sha }}
       empty_scope: ${{ steps.context.outputs.empty_scope }}
       started: ${{ steps.started.outputs.started }}
 
@@ -318,6 +319,8 @@ jobs:
           REVIEW_EXCLUDE_PATHSPECS: ${{ inputs.review_exclude_pathspecs }}
         run: |
           set -euo pipefail
+          head_sha="$(git rev-parse --verify HEAD^2)"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
           # Materialize the reviewable delta BEFORE the purge step mutates the
           # working tree (the purge deletes PR-supplied agent config from disk;
           # a later `git diff` against a mutated tree could confuse the agent).
@@ -726,6 +729,7 @@ jobs:
         if: needs.codex-review.result == 'success' && needs.codex-review.outputs.final_message != ''
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         env:
+          REVIEW_HEAD_SHA: ${{ needs.codex-review.outputs.review_head_sha }}
           CODEX_FINAL_MESSAGE: ${{ needs.codex-review.outputs.final_message }}
           CODEX_MODEL: ${{ inputs.model }}
         with:
@@ -735,10 +739,16 @@ jobs:
               console.log('No review message to post — skipping.');
               return;
             }
-            await github.rest.pulls.createReview({
+            const commitId = (process.env.REVIEW_HEAD_SHA || '').trim();
+            if (!/^[0-9a-f]{40}$/i.test(commitId)) {
+              core.setFailed('Missing or invalid review_head_sha — refusing to post unpinned PR review.');
+              return;
+            }
+            const { data: review } = await github.rest.pulls.createReview({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.payload.pull_request.number,
+              commit_id: commitId,
               body: [
                 '## Codex Review',
                 '',
@@ -749,6 +759,18 @@ jobs:
               ].join('\n'),
               event: 'COMMENT',
             });
+            if (!Number.isSafeInteger(review.id) || review.id <= 0 || review.commit_id !== commitId) {
+              core.setFailed('GitHub returned an unexpected review ID or commit.');
+              return;
+            }
+            core.notice(JSON.stringify({
+              reviewer: 'codex',
+              pull_number: context.payload.pull_request.number,
+              head_sha: review.commit_id,
+              run_id: process.env.GITHUB_RUN_ID,
+              run_attempt: process.env.GITHUB_RUN_ATTEMPT,
+              review_id: review.id,
+            }), { title: 'review-publication-v1' });
 
       - name: Post empty-scope skip notice
         if: needs.codex-review.result == 'success' && needs.codex-review.outputs.empty_scope == 'true'

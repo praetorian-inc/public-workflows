@@ -1183,7 +1183,7 @@ jobs:
               core.setFailed('Missing or invalid review_head_sha — refusing to post unpinned PR review.');
               return;
             }
-            await github.rest.pulls.createReview({
+            const { data: review } = await github.rest.pulls.createReview({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.payload.pull_request.number,
@@ -1191,6 +1191,18 @@ jobs:
               body,
               event: 'COMMENT',
             });
+            if (!Number.isSafeInteger(review.id) || review.id <= 0 || review.commit_id !== commitId) {
+              core.setFailed('GitHub returned an unexpected review ID or commit.');
+              return;
+            }
+            core.notice(JSON.stringify({
+              reviewer: 'claude',
+              pull_number: context.payload.pull_request.number,
+              head_sha: review.commit_id,
+              run_id: process.env.GITHUB_RUN_ID,
+              run_attempt: process.env.GITHUB_RUN_ATTEMPT,
+              review_id: review.id,
+            }), { title: 'review-publication-v1' });
 
       - name: Post empty-scope skip notice
         if: needs.claude-code-action.result == 'success' && needs.claude-code-action.outputs.empty_scope == 'true'
