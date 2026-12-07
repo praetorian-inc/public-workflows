@@ -34,6 +34,7 @@ on:
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/dependabot-cooldown-org-gate.test.sh'
       - 'test/version-check.test.sh'
       - 'test/open-pr.test.js'
       - 'test/smoke-graphify-mcp.sh'
@@ -66,6 +67,7 @@ on:
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
       - 'test/linear-id-required.test.sh'
+      - 'test/dependabot-cooldown-org-gate.test.sh'
       - 'test/version-check.test.sh'
       - 'test/open-pr.test.js'
       - 'test/smoke-graphify-mcp.sh'
@@ -170,6 +172,9 @@ jobs:
 
       - name: Unit-test the Linear issue id check (LAB-4594)
         run: bash test/linear-id-required.test.sh
+
+      - name: Unit-test the Dependabot cooldown gate (ENG-12231)
+        run: bash test/dependabot-cooldown-org-gate.test.sh
 
       - name: Unit-test version-check dependabot workflow-only exemption (LAB-8464)
         run: bash test/version-check.test.sh
