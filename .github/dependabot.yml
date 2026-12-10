@@ -1,0 +1,36 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      third-party-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      third-party-actions-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+    ignore:
+      # Tied to production IAM by commit SHA: see leaderboard-backfill-caller.yml.
+      - dependency-name: "praetorian-inc/public-workflows/.github/workflows/leaderboard-metrics.yml"
+      - dependency-name: "praetorian-inc/public-workflows/.github/workflows/leaderboard-backfill.yml"
+      # Every other pin of this repository on itself is set by hand: each merge here cuts a new tag, so a bump would never catch up.
+      - dependency-name: "praetorian-inc/public-workflows*"
+      # Held while a `uses:` line of each has text after its version: Dependabot would move the SHA and leave the old version label (README, "Caller hygiene rules").
+      - dependency-name: "actions/create-github-app-token"
+      - dependency-name: "goreleaser/goreleaser-action"
+      - dependency-name: "openai/codex-action"
