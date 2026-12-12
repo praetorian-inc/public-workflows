@@ -226,7 +226,7 @@ jobs:
       pr_numbers: ${{ steps.parse.outputs.pr_numbers }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           # No step in this job makes a network call, so the allowlist is
           # deliberately EMPTY. Verified supported at this pin: with
@@ -335,7 +335,7 @@ jobs:
       # harden-runner step summary names the host: add it there and here rather
       # than reverting to audit.
       - name: Harden runner
-        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
