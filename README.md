@@ -132,7 +132,7 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 | `gosec` | v2.22.11 | Requires Go >= 1.24. Installed via `go install github.com/securego/gosec/v2/cmd/gosec@<version>` — the `securego/gosec` GitHub Action is not on the org allowlist, so we use a pinned `go install` instead. |
 | `govulncheck` | v1.1.4 | Requires Go >= 1.22. Installed via `go install golang.org/x/vuln/cmd/govulncheck@<version>`. |
 | `github/codeql-action/upload-sarif` | v4.35.2 | Used for SARIF upload to the Security tab (github-owned, always allowlisted). v4 runs on Node 24; v3 was on deprecated Node 20. |
-| `actions/setup-go` | v6.4.0 | Uses `go-version: stable` — the tool binaries analyze source; they don't need to match the consumer's go.mod Go version. |
+| `actions/setup-go` | SHA-pinned in the workflow, bumped by Dependabot | Uses `go-version: stable` — the tool binaries analyze source; they don't need to match the consumer's go.mod Go version. |
 
 ### `go-auto-tag.yml` — Go semver auto-tagging on merge
 
@@ -1272,7 +1272,7 @@ These reusables exist to be composed by the workflows above; consumer repos don'
 
 ### `.github/actions/open-pr` — Idempotent pull request opener (GitHub Octokit Git Data API)
 
-First-party composite action built on GitHub-owned `actions/github-script@v7` (SHA-pinned, pre-bundling `@octokit/rest` and `@actions/core` on Node 20). Detects working-tree changes against `HEAD` via an isolated temporary index (zero mutation of `HEAD`, local branches, or `.git/index`), then creates a **GitHub-verified signed commit** (`git.createBlob` / `git.createTree` / `git.createCommit` omitting custom author/committer), updates the remote branch (`git.createRef` / `git.updateRef` / `git.deleteRef`), and idempotently creates, updates, or closes the pull request (`pulls.*` / `issues.*`) strictly through Octokit.
+First-party composite action built on GitHub-owned `actions/github-script` (SHA-pinned, pre-bundling `@octokit/rest` and `@actions/core`). Detects working-tree changes against `HEAD` via an isolated temporary index (zero mutation of `HEAD`, local branches, or `.git/index`), then creates a **GitHub-verified signed commit** (`git.createBlob` / `git.createTree` / `git.createCommit` omitting custom author/committer), updates the remote branch (`git.createRef` / `git.updateRef` / `git.deleteRef`), and idempotently creates, updates, or closes the pull request (`pulls.*` / `issues.*`) strictly through Octokit.
 
 **Key properties & constraints:**
 
