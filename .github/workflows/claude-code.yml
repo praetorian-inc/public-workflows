@@ -168,7 +168,7 @@ jobs:
       - name: Checkout fetch script (same SHA as this reusable)
         id: checkout-pw
         continue-on-error: true
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -185,7 +185,7 @@ jobs:
 
       - name: Upload graph for the review job
         if: steps.fetch.outputs.present == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: review-graph
           path: graphify-out/
@@ -330,7 +330,7 @@ jobs:
         run: echo "started=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # Merge ref + depth 2, matching codex-code.yml / gemini-code.yml: HEAD is
           # the PR merge commit, HEAD^1 the immutable base, HEAD^2 the PR head — so
@@ -349,7 +349,7 @@ jobs:
       - name: Restore published graph
         if: needs.fetch-graph.result == 'success' && needs.fetch-graph.outputs.present == 'true'
         continue-on-error: true
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: review-graph
           path: graphify-out
@@ -497,7 +497,7 @@ jobs:
         id: checkout-pw
         if: steps.context.outputs.empty_scope != 'true'
         continue-on-error: true
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -782,7 +782,7 @@ jobs:
       # checked out after the review.
       - name: Checkout Claude failure classifier
         if: steps.claude-review.outcome == 'failure' && steps.context.outputs.empty_scope != 'true' && inputs.fallback_model != ''
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -982,7 +982,7 @@ jobs:
         id: checkout-helpers
         if: always() && !cancelled() && steps.context.outputs.empty_scope != 'true' && (steps.claude-review.outcome != 'skipped' || steps.claude-review-retry.outcome != 'skipped')
         continue-on-error: true
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -1167,7 +1167,7 @@ jobs:
             needs.claude-code-action.result == 'success' ||
             (needs.claude-code-action.result == 'failure' && needs.claude-code-action.outputs.test_requirements_failed == 'true')
           ) && needs.claude-code-action.outputs.empty_scope != 'true'
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         env:
           CLAUDE_REVIEW: ${{ needs.claude-code-action.outputs.review_output }}
           REVIEW_HEAD_SHA: ${{ needs.claude-code-action.outputs.review_head_sha }}
@@ -1194,7 +1194,7 @@ jobs:
 
       - name: Post empty-scope skip notice
         if: needs.claude-code-action.result == 'success' && needs.claude-code-action.outputs.empty_scope == 'true'
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
           script: |
             await github.rest.issues.createComment({
@@ -1206,7 +1206,7 @@ jobs:
 
       - name: Post timeout notice
         if: needs.claude-code-action.result == 'cancelled' && needs.claude-code-action.outputs.started == 'true'
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
