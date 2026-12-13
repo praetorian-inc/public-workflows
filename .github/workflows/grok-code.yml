@@ -198,7 +198,7 @@ jobs:
 
       - name: Upload graph for the review job
         if: steps.fetch.outputs.present == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.4.3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: review-graph
           path: graphify-out/
@@ -672,7 +672,7 @@ jobs:
       - name: Upload Grok skill trace
         if: always() && steps.context.outputs.empty_scope != 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.4.3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: grok-skill-trace
           path: ${{ runner.temp }}/grok-trace.jsonl
