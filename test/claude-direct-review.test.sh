@@ -740,8 +740,8 @@ import fs from 'node:fs';
 const [scriptPath, reportPath] = process.argv.slice(2);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const calls = [], failures = [];
-const github = { rest: { pulls: { async createReview(p) { calls.push(p); if (process.env.STUB_REJECT) throw new Error(process.env.STUB_REJECT); return { data: { id: 101 } }; } } } };
-const core = { setFailed(m) { failures.push(String(m)); } };
+const github = { rest: { pulls: { async createReview(p) { calls.push(p); if (process.env.STUB_REJECT) throw new Error(process.env.STUB_REJECT); return { data: { id: 101, commit_id: p.commit_id } }; } } } };
+const core = { notice() {}, setFailed(m) { failures.push(String(m)); } };
 const context = { repo: { owner: 'example-org', repo: 'example-repo' }, payload: { pull_request: { number: 42 } } };
 try {
   await new AsyncFunction('github', 'context', 'core', fs.readFileSync(scriptPath, 'utf8'))(github, context, core);

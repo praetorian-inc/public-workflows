@@ -272,6 +272,16 @@ jobs:
 
 No secrets required — uses the auto-granted `GITHUB_TOKEN`.
 
+### PR review publication receipts
+
+After GitHub creates a PR review, the Claude, Codex, Gemini and Grok workflows each emit a check-run notice titled `review-publication-v1` from the `post-feedback` job. Its JSON message identifies the exact commit the reviewer examined and the review GitHub returned.
+
+```json
+{"reviewer":"claude","pull_number":123,"head_sha":"0123456789abcdef0123456789abcdef01234567","run_id":"456","run_attempt":"1","review_id":789}
+```
+
+Consumers should verify the caller workflow and pinned reusable workflow, read the notice from that run attempt's publisher job, and match the submitted review ID and commit against the PR. A valid receipt survives a later unrelated job failure. Missing receipts leave publication unverified.
+
 ### `claude-code.yml` — Claude PR Assistant (hardened)
 
 Runs Claude as a PR reviewer using a **two-job least-privilege split** (`claude-code-action` + `post-feedback`). **All security posture is hardcoded in the reusable workflow.** Callers cannot widen the tool allowlist, relax the gates, or override the hardening — any such change requires a PR to this repo with `@praetorian-inc/security-engineering` review (see CODEOWNERS). The one model-selection knob callers do get is the strictly-validated `model` / `fallback_model` input pair (see the inputs table below).
