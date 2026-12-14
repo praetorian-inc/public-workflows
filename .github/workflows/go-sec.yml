@@ -371,7 +371,7 @@ jobs:
       # Prevents the GHAS 403 that turns a clean private-repo scan into a false-red.
       - name: Upload gosec SARIF
         if: ${{ always() && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
-        uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225  # v4.35.2
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
           sarif_file: ${{ inputs.working-directory }}/gosec-results.sarif
           category: gosec
@@ -502,7 +502,7 @@ jobs:
 
       - name: Upload govulncheck SARIF
         if: ${{ always() && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
-        uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225  # v4.35.2
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
         with:
           sarif_file: ${{ inputs.working-directory }}/govulncheck-results.sarif
           category: govulncheck
