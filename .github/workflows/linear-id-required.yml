@@ -46,6 +46,12 @@ on:
         type: string
         default: "10T 13T 14T 3RD 5TH ACCEPT ART ATT CLO CUS ENG FIN FIR INF INF2 IOT LAB MAR OFFSEC OPS PEO PRO3 PROD PS PSL REP RT SAL SOF SUP SUPTEST"
 
+      minimum-lines:
+        description: "Require an issue starting at this many additions plus deletions. Zero checks all PRs."
+        required: false
+        type: number
+        default: 0
+
       exempt-authors:
         description: "Space-separated GitHub logins whose pull requests need no Linear issue."
         required: false
@@ -92,6 +98,9 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
           BODY: ${{ github.event.pull_request.body }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
+          MINIMUM_LINES: ${{ inputs.minimum-lines }}
+          ADDITIONS: ${{ github.event.pull_request.additions }}
+          DELETIONS: ${{ github.event.pull_request.deletions }}
           TEAM_KEYS: ${{ inputs.team-keys }}
           EXEMPT_AUTHORS: ${{ inputs.exempt-authors }}
         run: |
@@ -127,6 +136,15 @@ jobs:
               exit 0
             fi
           done
+
+          # Missing or malformed counts must not exempt a pull request.
+          if [[ "$MINIMUM_LINES" =~ ^[1-9][0-9]*$ && "$ADDITIONS" =~ ^[0-9]+$ && "$DELETIONS" =~ ^[0-9]+$ ]]; then
+            changed=$((10#$ADDITIONS + 10#$DELETIONS))
+            if (( changed < MINIMUM_LINES )); then
+              echo "$changed changed lines, below the $MINIMUM_LINES-line minimum for a Linear issue."
+              exit 0
+            fi
+          fi
 
           id="(${keys})-[0-9]+"
           after='([^[:alnum:]]|$)'

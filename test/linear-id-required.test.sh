@@ -90,11 +90,16 @@ want = {
     "TITLE": "${{ github.event.pull_request.title }}",
     "BODY": "${{ github.event.pull_request.body }}",
     "AUTHOR": "${{ github.event.pull_request.user.login }}",
+    "MINIMUM_LINES": "${{ inputs.minimum-lines }}",
+    "ADDITIONS": "${{ github.event.pull_request.additions }}",
+    "DELETIONS": "${{ github.event.pull_request.deletions }}",
     "TEAM_KEYS": "${{ inputs.team-keys }}",
     "EXEMPT_AUTHORS": "${{ inputs.exempt-authors }}",
 }
 check("env: maps exactly the pull request fields and inputs the cases set", env == want, want, env)
 
+minimum = inputs.get("minimum-lines") or {}
+check("minimum-lines defaults to numeric zero", minimum.get("type") == "number" and minimum.get("default") == 0, "number, 0", minimum)
 keys = (inputs.get("team-keys") or {}).get("default") or ""
 check("team-keys has a default", bool(keys.strip()), "non-empty", keys)
 exempt = (inputs.get("exempt-authors") or {}).get("default") or ""
@@ -122,7 +127,7 @@ fi
 
 DEFAULT_KEYS="$(cat "$WORKDIR/team-keys.txt")"
 
-# run_step <branch> <title> <body> [author] [event] [team-keys] [exempt-authors]
+# run_step <branch> <title> <body> [author] [event] [team-keys] [exempt-authors] [minimum-lines] [additions] [deletions]
 # Runs the extracted step with only its env: names set; leaves the exit status
 # in RC and stdout+stderr in OUT.
 run_step() {
@@ -130,6 +135,7 @@ run_step() {
     cd "$WORKDIR" && env -i PATH="$PATH" \
       EVENT_NAME="${5:-pull_request}" \
       BRANCH="$1" TITLE="$2" BODY="$3" \
+      MINIMUM_LINES="${8-0}" ADDITIONS="${9-}" DELETIONS="${10-}" \
       AUTHOR="${4:-octocat}" \
       TEAM_KEYS="${6-$DEFAULT_KEYS}" \
       EXEMPT_AUTHORS="${7-dependabot[bot]}" \
@@ -160,6 +166,20 @@ expect_fail() { # expect_fail <name> <run_step args...>
     bad "$name" "rc!=0 and the no-issue error" "rc=$RC, $(printf '%s' "$OUT" | head -n1)"
   fi
 }
+
+section "Minimum changed lines"
+no_issue=("fix" "Small change" "" "octocat" "pull_request" "$DEFAULT_KEYS" "")
+run_step "${no_issue[@]}" 26 12 13
+if [ "$RC" -eq 0 ] && [[ "$OUT" == "25 changed lines,"* ]]; then
+  ok "below the minimum passes without an issue"
+else
+  bad "below the minimum passes without an issue" "rc=0 and size message" "rc=$RC, $OUT"
+fi
+expect_fail "at the minimum requires an issue" "${no_issue[@]}" 26 13 13
+expect_fail "above the minimum requires an issue" "${no_issue[@]}" 26 0 27
+expect_fail "zero threshold checks empty diffs" "${no_issue[@]}" 0 0 0
+expect_fail "missing deletions cannot exempt" "${no_issue[@]}" 26 1 ""
+expect_fail "invalid additions cannot exempt" "${no_issue[@]}" 26 invalid 1
 
 # ── Passing pull requests ────────────────────────────────────────────────────
 section "An id in the branch name or title passes"

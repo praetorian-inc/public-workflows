@@ -698,6 +698,7 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 | Input | Default | Purpose |
 |---|---|---|
 | `team-keys` | every team key in the Praetorian workspace on 2026-11-17 | Space- or newline-separated keys an id may start with. Letters and digits only. A team created later needs a release or the full list here |
+| `minimum-lines` | `0` | Require an issue at or above this many additions plus deletions across the PR. Set to `26` to pass PRs of up to 25 lines. Missing counts still require the normal check. |
 | `exempt-authors` | `dependabot[bot]` | Space-separated logins whose pull requests need no issue |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
 | `harden-runner-policy` | `audit` | `audit` or `block`. The job makes no network calls |
