@@ -1196,7 +1196,7 @@ Collects merged-PR metrics (author, additions/deletions, changed files, capabili
 ```yaml
 name: Leaderboard Metrics
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 permissions:
   contents: read

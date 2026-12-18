@@ -5,8 +5,7 @@
 name: Leaderboard Metrics Caller
 
 on:
-  # zizmor: ignore[dangerous-triggers]  # merge-event metadata only: no PR code checkout, read-only perms; reusable gates on merged == true internally
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions:
