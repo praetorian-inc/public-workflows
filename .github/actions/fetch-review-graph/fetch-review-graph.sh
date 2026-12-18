@@ -90,9 +90,9 @@ fi
 
 set +e
 run_json=$(gh run list -R "$slug" --workflow graphify-graph.yml --status success \
-  --branch "$br" -L 1 \
-  --json databaseId,headSha,headBranch,url,updatedAt \
-  --jq '.[0] // empty' 2>/dev/null)
+  --branch "$br" -L 10 \
+  --json databaseId,headSha,headBranch,url,updatedAt,event \
+  --jq 'map(select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")) | .[0] // empty' 2>/dev/null)
 rc=$?
 set -e
 if [ "$rc" -ne 0 ]; then
