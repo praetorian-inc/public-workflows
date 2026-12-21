@@ -167,6 +167,8 @@ expect_pass "Linear's branch format"            "branch name" "lab-4594" "nathan
 expect_pass "lowercase id in a branch"          "branch name" "eng-1234" "fix/eng-1234-thing" "x" ""
 expect_pass "uppercase id at the branch start"  "branch name" "ENG-1234" "ENG-1234" "x" ""
 expect_pass "digit-leading key 13T"             "branch name" "13t-202"  "feat/13t-202-crawl" "x" ""
+expect_pass "AUTO key in a branch"              "branch name" "auto-908" "auto-908-command-list" "x" ""
+expect_pass "ACCRC key in a title"              "title"       "ACCRC-12" "fix/release-branch" "ACCRC-12: rerun rc acceptance" ""
 expect_pass "id after an underscore"            "branch name" "eng-5"    "feat_eng-5_thing" "x" ""
 expect_pass "id in the title"                   "title"       "ENG-1234" "luigi/fix-waf-flags" "ENG-1234: fix the WAF flags" ""
 expect_pass "lowercase id in the title"         "title"       "eng-77"   "x" "fix(ui): row height (eng-77)" ""
@@ -176,6 +178,8 @@ section "An id after a magic word in the body passes"
 expect_pass "Fixes ENG-1234"                    "body" "Fixes ENG-1234"  "x" "y" "## Summary"$'\n'"Fixes ENG-1234"
 expect_pass "lowercase magic word and id"       "body" "closes eng-9"    "x" "y" "closes eng-9"
 expect_pass "Part of 13T-5"                     "body" "Part of 13T-5"   "x" "y" "- Part of 13T-5"
+expect_pass "Fixes AUTO-908"                    "body" "Fixes AUTO-908"  "x" "y" "Fixes AUTO-908"
+expect_pass "Refs ACCRC-7"                      "body" "Refs ACCRC-7"    "x" "y" "Refs ACCRC-7"
 expect_pass "Related to across two spaces"      "body" "Related  to ENG-8" "x" "y" "Related  to ENG-8."
 expect_pass "magic word and a colon"            "body" "Resolves: ENG-4" "x" "y" "Resolves: ENG-4"
 expect_pass "Markdown link after the word"      "body" "Closes [ENG-11"  "x" "y" "Closes [ENG-11](https://linear.app/praetorianlabs/issue/ENG-11)"
@@ -234,7 +238,7 @@ for want in "Branch name" "yourname/eng-1234-short-description" "Copy git branch
             "Title" "ENG-1234: Fix the export button" \
             "Body" "Fixes ENG-1234" "A bare id in the body is not enough" \
             "Close and reopen the pull request, or push a commit." \
-            "only when the workflow lists edited." "13T"; do
+            "only when the workflow lists edited." "13T" "ACCRC" "AUTO"; do
   if printf '%s' "$OUT" | grep -qF -- "$want"; then
     ok "message names: $want"
   else
