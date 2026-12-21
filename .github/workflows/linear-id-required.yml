@@ -41,10 +41,10 @@ on:
   workflow_call:
     inputs:
       team-keys:
-        description: "Space- or newline-separated Linear team keys an id may start with. The default is every team key in the Praetorian workspace on 2026-11-17; pass the full list to add a newer team before a release carries it."
+        description: "Space- or newline-separated Linear team keys an id may start with. The default is every team key in the Praetorian workspace on 2026-12-21; pass the full list to add a newer team before a release carries it."
         required: false
         type: string
-        default: "10T 13T 14T 3RD 5TH ACCEPT ART ATT CLO CUS ENG FIN FIR INF INF2 IOT LAB MAR OFFSEC OPS PEO PRO3 PROD PS PSL REP RT SAL SOF SUP SUPTEST"
+        default: "10T 13T 14T 3RD 5TH ACCEPT ACCRC ART ATT AUTO CLO CUS ENG FIN FIR INF INF2 IOT LAB MAR OFFSEC OPS PEO PRO3 PROD PS PSL REP RT SAL SOF SUP SUPTEST"
 
       exempt-authors:
         description: "Space-separated GitHub logins whose pull requests need no Linear issue."
