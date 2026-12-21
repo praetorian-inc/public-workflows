@@ -289,11 +289,11 @@ assert job["if"] == (
     "(github.event.pull_request.head.repo.full_name == github.repository || "
     "github.event.repository.visibility != 'public')"
 )
-assert job["uses"] == "praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@35f557468e406a91e3589d31e4ece308504d916f"
-assert "35f557468e406a91e3589d31e4ece308504d916f  # v2.22.0" in text
+assert job["uses"] == "praetorian-inc/public-workflows/.github/workflows/linear-id-required.yml@5bd9fb8ff2f4d1ebffcab2bda159ba84b6d0e371"
+assert "5bd9fb8ff2f4d1ebffcab2bda159ba84b6d0e371  # v2.22.10" in text
 print("org gate contract ok")
 PY
-ok "org gate pins v2.22.0 and exempts only public cross-repository pull requests"
+ok "org gate pins v2.22.10 and exempts only public cross-repository pull requests"
 
 printf '\n  passed: %d   failed: %d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
