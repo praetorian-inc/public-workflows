@@ -712,7 +712,7 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 
 ### `linear-id-org-gate.yml` — org ruleset workflow
 
-Calls `linear-id-required.yml` at `v2.22.0`. A pull request must name an issue, except a pull request into a public repository from a different repository. Private and internal repositories are not exempt.
+Calls `linear-id-required.yml` at `v2.22.10`. A pull request must name an issue, except a pull request into a public repository from a different repository. Private and internal repositories are not exempt.
 
 Do not add admins to `bypass_actors`. Add the `praetorian-ci-version-bumper` app (Integration ID `3393916`) with bypass mode `always`. A required workflow blocks direct pushes, and that app pushes version bumps to the default branch.
 
