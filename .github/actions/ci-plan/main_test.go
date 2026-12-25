@@ -84,6 +84,10 @@ func TestCLI(t *testing.T) {
 	if err == nil || !strings.Contains(string(out), `missing comparison job "missing"`) {
 		t.Fatalf("expected missing job error, got %q (%v)", out, err)
 	}
+	out, err = cli("", "run").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "--expected requires --compare-job") {
+		t.Fatalf("expected unpaired flag error, got %q (%v)", out, err)
+	}
 }
 
 func TestComparison(t *testing.T) {
@@ -152,5 +156,16 @@ func TestCommittedChanges(t *testing.T) {
 	}
 	if _, err := plan(rules, "pull_request", "", merge, "unknown"); err == nil {
 		t.Error("accepted malformed change count")
+	}
+
+	// A subdirectory invocation must still see changes outside that directory.
+	git("config", "diff.relative", "true")
+	if err := os.Mkdir("sub", 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir("sub")
+	paths, fallback := changes("local", "HEAD~3", "HEAD~2")
+	if len(paths) != 1 || paths[0] != "a\nb.go" {
+		t.Errorf("expected repository-relative paths, got %q (%s)", paths, fallback)
 	}
 }

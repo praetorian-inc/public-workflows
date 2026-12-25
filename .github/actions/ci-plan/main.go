@@ -116,7 +116,7 @@ func changes(event, base, head string) ([]string, string) {
 	}
 	// A move is both a removal and an addition. NUL preserves every filename.
 	data, err := exec.Command("git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
-		"--name-only", "-z", from, to, "--").Output()
+		"--no-relative", "--name-only", "-z", from, to, "--").Output()
 	if err != nil || len(data) == 0 || data[len(data)-1] != 0 {
 		return nil, "empty or unavailable diff"
 	}
@@ -197,6 +197,9 @@ func run() error {
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("unexpected arguments")
+	}
+	if *expected != "" && *job == "" {
+		return errors.New("--expected requires --compare-job")
 	}
 	rules, err := readRules(*config)
 	if err != nil {

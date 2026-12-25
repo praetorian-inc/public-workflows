@@ -108,8 +108,14 @@ jobs:
           compare-job: all
           expected: run
 
-      - name: Fail if the plan omits either job or skips the catch-all rule
-        if: ${{ !fromJSON(steps.planner.outputs.plan).all.run || !fromJSON(steps.planner.outputs.plan).docs.reason }}
+      - name: Fail on missing decisions or an unexpected PR fallback
+        if: >-
+          ${{ !fromJSON(steps.planner.outputs.plan).all.run ||
+              !fromJSON(steps.planner.outputs.plan).docs.reason ||
+              (github.event_name == 'pull_request' &&
+               github.event.pull_request.changed_files > 0 &&
+               github.event.pull_request.changed_files <= 3000 &&
+               fromJSON(steps.planner.outputs.plan).all.reason != 'matched') }}
         run: exit 1
 
       - name: Unit-test fetch-review-graph (ENG-5658)

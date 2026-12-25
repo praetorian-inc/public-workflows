@@ -32,7 +32,8 @@ Example caller file at `.github/ci-plan.json`:
 /tmp/ci-plan --base "$(git merge-base origin/main HEAD)" --head HEAD
 ```
 
-For each job, a changed path triggers a run if it matches `always`, or if it
+Paths are relative to the repository root, even when Git's `diff.relative`
+setting is enabled. A changed path triggers a job if it matches `always`, or if it
 matches `include` and misses `exclude`. Patterns use slash-separated
 [doublestar](https://github.com/bmatcuk/doublestar) globs. Each job needs
 at least one include. Cover the policy file and the relevant workflow in
@@ -52,7 +53,8 @@ for callers that run `verify-pins.yml`.
 
 The optional `config` input overrides the policy filename.
 For a comparison, pass `compare-job` and the existing selector's output in
-`expected` (`run`, `skip`, `true` or `false`). The CLI accepts the same flags.
+`expected` (`run`, `skip`, `true` or `false`). A nonempty `expected` requires
+`compare-job`. The CLI accepts the same flags.
 Each comparison appends both decisions and the planner reason to the step
 summary. Disagreements and unavailable selector outputs are informational.
 A missing job key is an error. Run previews in an independent job with
