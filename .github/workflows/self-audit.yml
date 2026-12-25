@@ -94,7 +94,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Test CI planner
+        run: go test -C .github/actions/ci-plan ./...
+
+      - name: Exercise the CI planner action
+        id: planner
+        uses: ./.github/actions/ci-plan
+        with:
+          config: .github/actions/ci-plan/testdata/jobs.json
+          compare-job: all
+          expected: run
+
+      - name: Fail on missing decisions or an unexpected PR fallback
+        if: >-
+          ${{ !fromJSON(steps.planner.outputs.plan).all.run ||
+              !fromJSON(steps.planner.outputs.plan).docs.reason ||
+              (github.event_name == 'pull_request' &&
+               github.event.pull_request.changed_files > 0 &&
+               github.event.pull_request.changed_files <= 3000 &&
+               fromJSON(steps.planner.outputs.plan).all.reason != 'matched') }}
+        run: exit 1
 
       - name: Unit-test fetch-review-graph (ENG-5658)
         run: bash test/fetch-review-graph.test.sh

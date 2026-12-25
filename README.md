@@ -12,6 +12,11 @@ These workflows are invocable from any `praetorian-inc` org repository via the r
 
 This setting bypasses the org-level "Selected actions" allowlist for same-org reusable workflow calls. Callers should still pin by commit SHA.
 
+## Shared actions
+
+The [CI planner](.github/actions/ci-plan/) previews which jobs a change would
+select using repository-owned path rules. The same Go CLI runs locally.
+
 ## Available workflows
 
 ### `go-ci.yml` — Go CI (lint + test + build)

@@ -1,0 +1,35 @@
+name: Plan CI jobs
+description: Compare committed trees using the caller's job filters. Requires Git and Go 1.25 or newer.
+inputs:
+  config:
+    description: Path to the caller's job filters
+    default: .github/ci-plan.json
+  compare-job:
+    description: Optional job key to compare with an existing selector
+  expected:
+    description: Existing selector result (run, skip, true or false)
+outputs:
+  plan:
+    description: JSON decisions keyed by job name
+    value: ${{ steps.select.outputs.plan }}
+runs:
+  using: composite
+  steps:
+    - id: select
+      shell: bash
+      env:
+        GOWORK: 'off'
+        CONFIG: ${{ inputs.config }}
+        JOB: ${{ inputs.compare-job }}
+        EXPECTED: ${{ inputs.expected }}
+        BEFORE: ${{ github.event.before }}
+        COUNT: ${{ github.event.pull_request.changed_files }}
+      run: |
+        set -euo pipefail
+        temp=$(mktemp -d)
+        trap 'rm -rf "$temp"' EXIT
+        go build -C "$GITHUB_ACTION_PATH" -mod=readonly -o "$temp/ci-plan" .
+        plan=$("$temp/ci-plan" --config="$CONFIG" --event="$GITHUB_EVENT_NAME" \
+          --head="$GITHUB_SHA" --base="$BEFORE" --pr-count="$COUNT" \
+          --compare-job="$JOB" --expected="$EXPECTED")
+        printf 'plan=%s\n' "$plan" >> "$GITHUB_OUTPUT"
