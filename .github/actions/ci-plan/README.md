@@ -41,14 +41,22 @@ the first triggering path.
 
 ## Preview in CI
 
-After checking out the caller with at least two commits of history and setting
-up Go, call `praetorian-inc/public-workflows/.github/actions/ci-plan@<commit-sha>`
-with a full SHA. The optional `config` input overrides the policy filename.
+Check out the caller with at least two commits of history. The action and
+Self-Audit use the runner's installed Go toolchain (1.25 or newer).
+Pin the action to a full commit SHA and include its matching release tag
+for callers that run `verify-pins.yml`.
+
+```yaml
+- uses: praetorian-inc/public-workflows/.github/actions/ci-plan@<commit-sha>  # vX.Y.Z
+```
+
+The optional `config` input overrides the policy filename.
 For a comparison, pass `compare-job` and the existing selector's output in
 `expected` (`run`, `skip`, `true` or `false`). The CLI accepts the same flags.
-The step summary shows both decisions and the planner reason. Disagreements
-and unavailable selector outputs are informational. A missing job key is an
-error. Run previews in an independent job with `continue-on-error: true`.
+Each comparison appends both decisions and the planner reason to the step
+summary. Disagreements and unavailable selector outputs are informational.
+A missing job key is an error. Run previews in an independent job with
+`continue-on-error: true`.
 
 Treat paths in the `plan` output as untrusted data. Keep required checks independent
 of a PR's proposed policy until the caller validates the expected job list

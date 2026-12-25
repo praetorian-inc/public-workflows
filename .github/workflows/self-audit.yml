@@ -94,10 +94,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Test CI planner
         run: go test -C .github/actions/ci-plan ./...
+
+      - name: Exercise the CI planner action
+        id: planner
+        uses: ./.github/actions/ci-plan
+        with:
+          config: .github/actions/ci-plan/testdata/jobs.json
+          compare-job: all
+          expected: run
+
+      - name: Fail if the plan omits either job or skips the catch-all rule
+        if: ${{ !fromJSON(steps.planner.outputs.plan).all.run || !fromJSON(steps.planner.outputs.plan).docs.reason }}
+        run: exit 1
 
       - name: Unit-test fetch-review-graph (ENG-5658)
         run: bash test/fetch-review-graph.test.sh

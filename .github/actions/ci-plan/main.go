@@ -187,7 +187,12 @@ func run() error {
 		report := comparison(d, *expected)
 		fmt.Fprintln(os.Stderr, report)
 		if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" {
-			if err := os.WriteFile(path, []byte(report+"\n"), 0600); err != nil {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+			if err != nil {
+				return err
+			}
+			_, writeErr := fmt.Fprintln(f, report)
+			if err := errors.Join(writeErr, f.Close()); err != nil {
 				return err
 			}
 		}

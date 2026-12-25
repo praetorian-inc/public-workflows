@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,7 @@ func TestInvalidRules(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rules.json")
 	for _, bad := range []string{
 		"{}", "null", `{"a":{}}`, `{"a":{"include":["["]}}`, `{"a":{"include":[""]}}`,
+		`{"a":{"include":["/src/**"]}}`, `{"a":{"include":["!docs/**"]}}`,
 		`{"a":{"include":["*"],"excude":["src"]}}`, `{"a":{"include":["*"]}} {}`,
 	} {
 		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
@@ -46,6 +48,41 @@ func TestInvalidRules(t *testing.T) {
 		if _, err := readRules(path); err == nil {
 			t.Errorf("accepted %s", bad)
 		}
+	}
+}
+
+func TestCLI(t *testing.T) {
+	dir := t.TempDir()
+	bin, summary := filepath.Join(dir, "ci-plan"), filepath.Join(dir, "summary")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	t.Setenv("GITHUB_STEP_SUMMARY", summary)
+	if err := os.WriteFile(summary, []byte("Earlier result\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cli := func(job, expected string) *exec.Cmd {
+		return exec.Command(bin, "--config=testdata/jobs.json", "--event=workflow_dispatch",
+			"--compare-job", job, "--expected", expected)
+	}
+	for _, cmd := range []*exec.Cmd{cli("all", "run"), cli("docs", "skip")} {
+		out, err := cmd.Output()
+		if err != nil || !json.Valid(out) || strings.Count(string(out), "\n") != 1 {
+			t.Fatalf("expected one line of JSON, got %q (%v)", out, err)
+		}
+	}
+	data, err := os.ReadFile(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if len(lines) != 3 || lines[0] != "Earlier result" ||
+		!strings.Contains(lines[1], "**match**") || !strings.Contains(lines[2], "**mismatch**") {
+		t.Fatalf("unexpected summary: %q", data)
+	}
+	out, err := cli("missing", "run").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), `missing comparison job "missing"`) {
+		t.Fatalf("expected missing job error, got %q (%v)", out, err)
 	}
 }
 
