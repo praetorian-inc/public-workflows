@@ -43,18 +43,25 @@ func readRules(path string) (map[string]rule, error) {
 		return nil, errors.New("expected one JSON object with at least one job")
 	}
 	for name, r := range rules {
-		if name == "" || len(r.Include) == 0 {
-			return nil, fmt.Errorf("job %q needs a name and an include list", name)
-		}
-		for _, list := range [][]string{r.Include, r.Exclude, r.Always} {
-			for _, p := range list {
-				if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "!") || !doublestar.ValidatePattern(p) {
-					return nil, fmt.Errorf("job %q has invalid glob %q", name, p)
-				}
-			}
+		if err := r.validate(name); err != nil {
+			return nil, err
 		}
 	}
 	return rules, nil
+}
+
+func (r rule) validate(name string) error {
+	if name == "" || len(r.Include) == 0 {
+		return fmt.Errorf("job %q needs a name and an include list", name)
+	}
+	for _, patterns := range [][]string{r.Include, r.Exclude, r.Always} {
+		for _, p := range patterns {
+			if p == "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "!") || !doublestar.ValidatePattern(p) {
+				return fmt.Errorf("job %q has invalid glob %q", name, p)
+			}
+		}
+	}
+	return nil
 }
 
 func matches(patterns []string, path string) bool {
@@ -159,6 +166,26 @@ func comparison(d decision, expected string) string {
 	return fmt.Sprintf("CI comparison **%s**. Existing selector **%s**. Planner **%s** (%s).", status, current, proposed, d.Reason)
 }
 
+func reportComparison(result map[string]decision, job, expected string) error {
+	d, ok := result[job]
+	if !ok {
+		return fmt.Errorf("missing comparison job %q", job)
+	}
+	report := comparison(d, expected)
+	fmt.Fprintln(os.Stderr, report)
+
+	path := os.Getenv("GITHUB_STEP_SUMMARY")
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(f, report)
+	return errors.Join(err, f.Close())
+}
+
 func run() error {
 	config := flag.String("config", ".github/ci-plan.json", "repository job filters")
 	event := flag.String("event", "local", "local, pull_request, push, or another event to run all jobs")
@@ -180,21 +207,8 @@ func run() error {
 		return err
 	}
 	if *job != "" {
-		d, ok := result[*job]
-		if !ok {
-			return fmt.Errorf("missing comparison job %q", *job)
-		}
-		report := comparison(d, *expected)
-		fmt.Fprintln(os.Stderr, report)
-		if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" {
-			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
-			if err != nil {
-				return err
-			}
-			_, writeErr := fmt.Fprintln(f, report)
-			if err := errors.Join(writeErr, f.Close()); err != nil {
-				return err
-			}
+		if err := reportComparison(result, *job, *expected); err != nil {
+			return err
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(result)
