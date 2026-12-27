@@ -46,7 +46,6 @@ jobs:
       working-directory: _test-fixtures/go-minimal
       enable-lint: false
       build-cmd-path: ./cmd/minimal
-      build-binary-name: minimal
       build-matrix-os: '["linux"]'
       build-matrix-arch: '["amd64"]'
 

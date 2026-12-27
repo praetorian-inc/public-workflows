@@ -36,9 +36,10 @@ Paths are relative to the repository root, even when Git's `diff.relative`
 setting is enabled. A changed path triggers a job if it matches `always`, or if it
 matches `include` and misses `exclude`. Patterns use slash-separated
 [doublestar](https://github.com/bmatcuk/doublestar) globs. Each job needs
-at least one include. Cover the policy file and the relevant workflow in
-each job. The JSON result gives a boolean `run`, a reason and, on a match,
-the first triggering path.
+at least one include. The command rejects duplicate JSON keys and unknown
+fields. Use the exact lowercase field names shown above. Cover the policy
+file and the relevant workflow in each job. The JSON result gives a boolean
+`run`, a reason and, on a match, the first triggering path.
 
 ## Preview in CI
 
@@ -54,11 +55,16 @@ for callers that run `verify-pins.yml`.
 
 The optional `working-directory` input selects the caller checkout. The
 `config` input overrides the policy filename relative to that directory.
-Pass `select-job` to receive a `skip` output for one exact job key. Only
-a known job with a negative decision returns `true`. PRs run all jobs if the
-policy changes or Git cannot identify it as a single tracked regular file
-in the caller checkout. Check the action's outcome before using
-`skip`, as [go-ci.yml](../../workflows/go-ci.yml) does.
+On PRs the planner reads a regular file from the merge commit being evaluated.
+Local and push comparisons use the working copy, so you can try rules
+before committing.
+
+Pass `select-job` to receive a `skip` output for one exact job key and a
+short reason in the step summary. Only a known job with a negative decision
+returns `true`. A PR editing the policy selects every job. If the committed
+policy is unavailable, selection reports a run for the requested job only.
+Without a selection, an unavailable policy is an error. Check the action's
+outcome before using `skip`, as [go-ci.yml](../../workflows/go-ci.yml) does.
 
 For a comparison, pass `compare-job` and the existing selector's output in
 `expected` (`run`, `skip`, `true` or `false`). A nonempty `expected` requires
@@ -75,7 +81,8 @@ and protects policy changes.
 The action compares both sides of a rename and includes deletions. It compares a
 PR's merge commit to its first parent and a push to its previous tip. A
 multi-commit push may require more history. Missing history, a failed or empty
-diff, a PR reporting zero or over 3,000 files, fewer paths than reported, or other events select all
-configured jobs. Malformed configuration or PR counts fail the command.
+diff, a PR reporting zero or over 3,000 files, fewer paths than reported,
+or other events select all configured jobs. Malformed configuration or PR
+counts fail the command.
 To reproduce a PR, use `--event pull_request --head <merge-sha> --pr-count <count>`.
 For a push, use `--event push --base <before-sha> --head <after-sha>`.
