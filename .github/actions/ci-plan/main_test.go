@@ -51,12 +51,18 @@ func TestInvalidRules(t *testing.T) {
 	}
 }
 
-func TestCLI(t *testing.T) {
-	dir := t.TempDir()
-	bin, summary := filepath.Join(dir, "ci-plan"), filepath.Join(dir, "summary")
+func buildCLI(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "ci-plan")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
+	return bin
+}
+
+func TestCLI(t *testing.T) {
+	bin := buildCLI(t)
+	summary := filepath.Join(t.TempDir(), "summary")
 	t.Setenv("GITHUB_STEP_SUMMARY", summary)
 	if err := os.WriteFile(summary, []byte("Earlier result\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -102,7 +108,8 @@ func TestComparison(t *testing.T) {
 	}
 }
 
-func TestCommittedChanges(t *testing.T) {
+func fixtureRepo(t *testing.T) func(...string) string {
+	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
@@ -121,6 +128,53 @@ func TestCommittedChanges(t *testing.T) {
 	git("config", "user.name", "Test")
 	git("config", "user.email", "test@example.org")
 	git("commit", "--allow-empty", "-m", "base")
+	return git
+}
+
+func TestActionSelection(t *testing.T) {
+	bin := buildCLI(t)
+	git := fixtureRepo(t)
+	commit := func(path, text string) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", path)
+		git("commit", "-m", path)
+		return git("commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-p", "HEAD", "-m", "merge")
+	}
+	policy := commit("policy.json", `{"go":{"include":["**/*.go","lifecycle.json"]}}`)
+	embedded := commit("lifecycle.json", "{}")
+	docs := commit("README.md", "Documentation")
+	for _, tc := range []struct {
+		head, key, count, skip string
+	}{
+		{docs, "go", "1", "true"},
+		{embedded, "go", "1", "false"},
+		{policy, "go", "1", "false"},
+		{docs, "missing", "1", "false"},
+		{docs, "", "1", "false"},
+		{docs, "go", "0", "false"},
+		{docs, "go", "2", "false"},
+		{"HEAD", "go", "1", "false"},
+	} {
+		output := filepath.Join(t.TempDir(), "output")
+		cmd := exec.Command(bin, "--event=pull_request", "--config=policy.json", "--head", tc.head,
+			"--pr-count", tc.count, "--select-job", tc.key, "--github-output", output)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%+v: %v %s", tc, err, out)
+		}
+		out, err := os.ReadFile(output)
+		plan, skip, _ := strings.Cut(string(out), "\n")
+		payload, ok := strings.CutPrefix(plan, "plan=")
+		if err != nil || !ok || !json.Valid([]byte(payload)) || skip != "skip="+tc.skip+"\n" {
+			t.Errorf("%+v: got %q (%v)", tc, out, err)
+		}
+	}
+}
+
+func TestCommittedChanges(t *testing.T) {
+	git := fixtureRepo(t)
 	if err := os.WriteFile("a\nb.go", []byte("package x"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -149,12 +203,12 @@ func TestCommittedChanges(t *testing.T) {
 		{"pull_request", "", merge, "2", true, true},
 		{"pull_request", "", merge, "3001", true, true},
 	} {
-		got, err := plan(rules, tc.event, tc.base, tc.head, tc.count)
+		got, err := plan(rules, tc.event, tc.base, tc.head, tc.count, ".github/ci-plan.json")
 		if err != nil || got["compile"].Run != tc.compile || got["docs"].Run != tc.docs {
 			t.Errorf("%+v: got %+v, %v", tc, got, err)
 		}
 	}
-	if _, err := plan(rules, "pull_request", "", merge, "unknown"); err == nil {
+	if _, err := plan(rules, "pull_request", "", merge, "unknown", ".github/ci-plan.json"); err == nil {
 		t.Error("accepted malformed change count")
 	}
 

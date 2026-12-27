@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -123,7 +124,7 @@ func changes(event, base, head string) ([]string, string) {
 	return strings.Split(string(data[:len(data)-1]), "\x00"), ""
 }
 
-func plan(rules map[string]rule, event, base, head, count string) (map[string]decision, error) {
+func plan(rules map[string]rule, event, base, head, count, policy string) (map[string]decision, error) {
 	paths, fallback := changes(event, base, head)
 	if event == "pull_request" {
 		n, err := strconv.ParseUint(count, 10, 64)
@@ -132,8 +133,12 @@ func plan(rules map[string]rule, event, base, head, count string) (map[string]de
 		}
 		// Preserve conservative behavior for large PRs and detect short diffs.
 		// Splitting a rename can increase the number of paths.
-		if fallback == "" && (n > 3000 || n > uint64(len(paths))) {
+		if fallback == "" && (n == 0 || n > 3000 || n > uint64(len(paths))) {
 			fallback = "large or incomplete PR comparison"
+		}
+		// A PR cannot use its own policy edit to skip required checks.
+		if slices.Contains(paths, policy) {
+			fallback = "policy changed"
 		}
 	}
 	result := make(map[string]decision, len(rules))
@@ -174,7 +179,10 @@ func reportComparison(result map[string]decision, job, expected string) error {
 	report := comparison(d, expected)
 	fmt.Fprintln(os.Stderr, report)
 
-	path := os.Getenv("GITHUB_STEP_SUMMARY")
+	return appendOutput(os.Getenv("GITHUB_STEP_SUMMARY"), report)
+}
+
+func appendOutput(path, text string) error {
 	if path == "" {
 		return nil
 	}
@@ -182,7 +190,7 @@ func reportComparison(result map[string]decision, job, expected string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(f, report)
+	_, err = fmt.Fprintln(f, text)
 	return errors.Join(err, f.Close())
 }
 
@@ -194,6 +202,8 @@ func run() error {
 	count := flag.String("pr-count", "", "reported changed-file count for pull_request")
 	job := flag.String("compare-job", "", "job to compare with the existing selector")
 	expected := flag.String("expected", "", "existing selector result (run, skip, true or false)")
+	selected := flag.String("select-job", "", "job to use for the GitHub Actions skip output")
+	output := flag.String("github-output", "", "write action outputs to this file instead of stdout")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("unexpected arguments")
@@ -201,11 +211,14 @@ func run() error {
 	if *expected != "" && *job == "" {
 		return errors.New("--expected requires --compare-job")
 	}
+	if *selected != "" && *output == "" {
+		return errors.New("--select-job requires --github-output")
+	}
 	rules, err := readRules(*config)
 	if err != nil {
 		return err
 	}
-	result, err := plan(rules, *event, *base, *head, *count)
+	result, err := plan(rules, *event, *base, *head, *count, *config)
 	if err != nil {
 		return err
 	}
@@ -214,7 +227,15 @@ func run() error {
 			return err
 		}
 	}
-	return json.NewEncoder(os.Stdout).Encode(result)
+	if *output == "" {
+		return json.NewEncoder(os.Stdout).Encode(result)
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	d, ok := result[*selected]
+	return appendOutput(*output, fmt.Sprintf("plan=%s\nskip=%t", data, ok && !d.Run))
 }
 
 func main() {

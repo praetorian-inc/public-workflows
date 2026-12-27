@@ -20,6 +20,11 @@ name: Go CI (Callable)
 on:
   workflow_call:
     inputs:
+      ci-plan-job:
+        description: "Job key in .github/ci-plan.json for PR selection. Omit to run all enabled checks."
+        type: string
+        default: ""
+
       working-directory:
         description: "Working directory for the Go module (useful for multi-module repos)."
         required: false
@@ -137,18 +142,13 @@ permissions:
   contents: read
 
 jobs:
-  # Preflight: skip CI entirely if the PR has no Go-relevant file changes.
-  # Always runs on push-to-main, schedule, and workflow_dispatch (non-PR events).
-  # Saves 3-5 min of runner time on docs/config-only PRs. Skipped jobs count
-  # as passing for required status checks (unlike paths: filters which leave
-  # checks stuck "Pending").
   preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      has_go: ${{ steps.check.outputs.has_go }}
+      skip: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.skip == 'true' }}
     steps:
       - name: Harden Runner
         if: ${{ inputs.enable-harden-runner }}
@@ -158,71 +158,45 @@ jobs:
           allowed-endpoints: ${{ inputs.harden-runner-allowed-endpoints }}
           disable-sudo-and-containers: true
 
-      - name: Check for Go changes
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -eu
+      # Load the action from the pinned reusable workflow, never from the caller.
+      - name: Checkout planner
+        id: planner
+        if: >-
+          github.event_name == 'pull_request' && inputs.ci-plan-job != '' &&
+          job.workflow_sha != '' && job.workflow_repository != ''
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          sparse-checkout: .github/actions/ci-plan
+          persist-credentials: false
 
-          # Non-PR events (push to main, schedule, workflow_dispatch) always run.
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "has_go=true" >> "$GITHUB_OUTPUT"
-            echo "✓ Non-PR event ($EVENT_NAME) — Go CI will run."
-            exit 0
-          fi
+      - name: Checkout caller policy and merge parents
+        id: caller
+        if: steps.planner.outcome == 'success' && steps.planner.outputs.commit == job.workflow_sha
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: caller
+          fetch-depth: 2
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/ci-plan.json
+          persist-credentials: false
 
-          # Detect changed files via the commits compare API, which needs only
-          # `contents: read`. The pulls/{n}/files API would need `pull-requests:
-          # read` — and because a reusable workflow's job can never hold more
-          # permission than its caller grants, requiring it here silently broke
-          # every caller that pins a narrow `contents: read`-only permission set
-          # (the run dies at parse time with a logless startup_failure). Using
-          # compare keeps this preflight resolvable for all callers. Three-dot
-          # base...head yields the PR's changes relative to the merge base,
-          # matching pulls/files semantics.
-          #
-          # Fail open (run CI) if the compare call fails for ANY reason — a
-          # transient 5xx, a secondary rate limit, or a diff too large to
-          # generate. Wrapping the assignment in `if !` keeps `set -e` from
-          # aborting the step on that failure, so an API hiccup never silently
-          # blocks CI — it just runs it (the same posture as the >=300 cap below).
-          if ! FILES=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" --jq '.files[]?.filename' 2>/dev/null); then
-            echo "has_go=true" >> "$GITHUB_OUTPUT"
-            echo "✓ Could not list changed files (compare API error) — running Go CI to be safe."
-            exit 0
-          fi
-          COUNT=$(printf '%s\n' "$FILES" | grep -c . || true)
-
-          # The compare endpoint caps `.files` at 300. On a larger diff we cannot
-          # be sure no Go files changed, so fail open and run CI.
-          if [ "$COUNT" -ge 300 ]; then
-            echo "has_go=true" >> "$GITHUB_OUTPUT"
-            echo "✓ Large diff (>=300 changed files) — running Go CI to be safe."
-            exit 0
-          fi
-
-          echo "Changed files in PR ($COUNT total):"
-          printf '%s\n' "$FILES" | sed 's/^/  /'
-          echo
-
-          GO_RE='\.(go|mod|sum)$|^\.golangci|^Makefile$'
-          if printf '%s\n' "$FILES" | grep -E "$GO_RE" | grep -q .; then
-            echo "has_go=true" >> "$GITHUB_OUTPUT"
-            echo "✓ Go changes detected — CI will run."
-          else
-            echo "has_go=false" >> "$GITHUB_OUTPUT"
-            echo "⊘ No Go changes — CI will be skipped."
-          fi
+      - name: Select Go checks
+        id: plan
+        if: steps.caller.outcome == 'success' && steps.caller.outputs.commit == github.sha
+        continue-on-error: true
+        uses: ./.github/actions/ci-plan
+        with:
+          working-directory: caller
+          select-job: ${{ inputs.ci-plan-job }}
 
   modcheck:
     name: Module integrity
     needs: preflight
-    if: needs.preflight.outputs.has_go == 'true'
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -261,7 +235,7 @@ jobs:
   lint:
     name: Lint
     needs: preflight
-    if: needs.preflight.outputs.has_go == 'true' && inputs.enable-lint
+    if: needs.preflight.outputs.skip != 'true' && inputs.enable-lint
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -296,7 +270,7 @@ jobs:
   test:
     name: Test
     needs: preflight
-    if: needs.preflight.outputs.has_go == 'true' && inputs.enable-test
+    if: needs.preflight.outputs.skip != 'true' && inputs.enable-test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -344,7 +318,9 @@ jobs:
   build:
     name: Build
     needs: [preflight, test]
-    if: needs.preflight.outputs.has_go == 'true' && inputs.enable-build && inputs.build-cmd-path != ''
+    # A job-level skip prevents matrix expansion and drops required platform names.
+    # Allow a skipped Test dependency, but keep waiting for enabled tests to pass.
+    if: ${{ !cancelled() && !failure() && inputs.enable-build && inputs.build-cmd-path != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -356,7 +332,7 @@ jobs:
         goarch: ${{ fromJSON(inputs.build-matrix-arch) }}
     steps:
       - name: Harden Runner
-        if: ${{ inputs.enable-harden-runner }}
+        if: inputs.enable-harden-runner && needs.preflight.outputs.skip != 'true'
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
         with:
           egress-policy: ${{ inputs.harden-runner-policy }}
@@ -364,17 +340,20 @@ jobs:
           disable-sudo-and-containers: true
 
       - name: Checkout code
+        if: needs.preflight.outputs.skip != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup Go
+        if: needs.preflight.outputs.skip != 'true'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version-file: ${{ inputs.working-directory }}/${{ inputs.go-version-file }}
           cache-dependency-path: ${{ inputs.working-directory }}/go.sum
 
       - name: Determine binary name
+        if: needs.preflight.outputs.skip != 'true'
         id: binary
         env:
           BUILD_BINARY_NAME: ${{ inputs.build-binary-name }}
@@ -387,6 +366,7 @@ jobs:
           fi
 
       - name: Build
+        if: needs.preflight.outputs.skip != 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           GOOS: ${{ matrix.goos }}

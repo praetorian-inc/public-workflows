@@ -42,8 +42,9 @@ the first triggering path.
 
 ## Preview in CI
 
-Check out the caller with at least two commits of history. The action and
-Self-Audit use the runner's installed Go toolchain (1.25 or newer).
+Check out the caller with at least two commits of history. The action sets up
+Go from its own `go.mod` with caching disabled. Use a separate job when the
+application requires a different toolchain.
 Pin the action to a full commit SHA and include its matching release tag
 for callers that run `verify-pins.yml`.
 
@@ -51,7 +52,13 @@ for callers that run `verify-pins.yml`.
 - uses: praetorian-inc/public-workflows/.github/actions/ci-plan@<commit-sha>  # vX.Y.Z
 ```
 
-The optional `config` input overrides the policy filename.
+The optional `working-directory` input selects the caller checkout. The
+`config` input overrides the policy filename relative to that directory.
+Pass `select-job` to receive a `skip` output for one exact job key. Only
+a known job with a negative decision returns `true`. A PR changing the
+policy file selects all jobs. Check the action's outcome before using
+`skip`, as [go-ci.yml](../../workflows/go-ci.yml) does.
+
 For a comparison, pass `compare-job` and the existing selector's output in
 `expected` (`run`, `skip`, `true` or `false`). A nonempty `expected` requires
 `compare-job`. The CLI accepts the same flags.
@@ -67,7 +74,7 @@ and protects policy changes.
 The action compares both sides of a rename and includes deletions. It compares a
 PR's merge commit to its first parent and a push to its previous tip. A
 multi-commit push may require more history. Missing history, a failed or empty
-diff, over 3,000 PR files, fewer paths than reported, or other events select all
+diff, a PR reporting zero or over 3,000 files, fewer paths than reported, or other events select all
 configured jobs. Malformed configuration or PR counts fail the command.
 To reproduce a PR, use `--event pull_request --head <merge-sha> --pr-count <count>`.
 For a push, use `--event push --base <before-sha> --head <after-sha>`.

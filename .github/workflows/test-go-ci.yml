@@ -7,6 +7,8 @@ name: Test go-ci.yml (self-test)
 on:
   pull_request:
     paths:
+      - '.github/actions/ci-plan/**'
+      - '.github/ci-plan.json'
       - '.github/workflows/go-ci.yml'
       - '.github/workflows/test-go-ci.yml'
       - '_test-fixtures/go-minimal/**'
@@ -40,6 +42,7 @@ jobs:
     permissions:
       contents: read
     with:
+      ci-plan-job: go-minimal
       working-directory: _test-fixtures/go-minimal
       enable-lint: false
       build-cmd-path: ./cmd/minimal

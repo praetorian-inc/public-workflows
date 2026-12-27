@@ -14,8 +14,8 @@ This setting bypasses the org-level "Selected actions" allowlist for same-org re
 
 ## Shared actions
 
-The [CI planner](.github/actions/ci-plan/) previews which jobs a change would
-select using repository-owned path rules. The same Go CLI runs locally.
+The [CI planner](.github/actions/ci-plan/) selects jobs using repository-owned
+path rules. The same Go CLI runs locally.
 
 ## Available workflows
 
@@ -50,10 +50,36 @@ jobs:
     secrets: inherit
 ```
 
+**Optional PR selection**
+
+To filter pull requests, set `ci-plan-job: go` under `with` and define that
+key in the caller's `.github/ci-plan.json`. For example, a command that embeds
+JSON data could use this policy.
+
+```json
+{
+  "go": {
+    "include": ["**/*.go", "**/go.{mod,sum,work,work.sum}", ".golangci*", "Makefile", "data/**/*.json"],
+    "always": [".github/workflows/ci.yml"]
+  }
+}
+```
+
+Include every input to the module, tests and builds. Let the PR workflow
+start for every change so required checks can report. The planner compares
+the PR merge with its first parent. A nonmatching change skips module
+verification, lint and tests. Build still expands the matrix so each platform
+reports its check name, but the jobs skip checkout, setup and compilation.
+
+All enabled checks run on other events, on policy edits, or if the job key,
+policy or a reliable comparison is unavailable. The planner sets up its own
+Go version in preflight. Application jobs keep using the caller's Go version.
+
 **All inputs** (all optional with sensible defaults):
 
 | Input | Default | Purpose |
 |---|---|---|
+| `ci-plan-job` | `""` | Job key for PR selection. Omit to run every enabled check. |
 | `working-directory` | `.` | Working dir for multi-module repos |
 | `go-version-file` | `go.mod` | Path to go.mod (relative to `working-directory`) |
 | `enable-lint` | `true` | Run golangci-lint |
