@@ -55,8 +55,9 @@ for callers that run `verify-pins.yml`.
 The optional `working-directory` input selects the caller checkout. The
 `config` input overrides the policy filename relative to that directory.
 Pass `select-job` to receive a `skip` output for one exact job key. Only
-a known job with a negative decision returns `true`. A PR changing the
-policy file selects all jobs. Check the action's outcome before using
+a known job with a negative decision returns `true`. PRs run all jobs if the
+policy changes or Git cannot identify it as a single tracked regular file
+in the caller checkout. Check the action's outcome before using
 `skip`, as [go-ci.yml](../../workflows/go-ci.yml) does.
 
 For a comparison, pass `compare-job` and the existing selector's output in

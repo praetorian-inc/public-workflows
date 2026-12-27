@@ -124,6 +124,17 @@ func changes(event, base, head string) ([]string, string) {
 	return strings.Split(string(data[:len(data)-1]), "\x00"), ""
 }
 
+// Ask Git for the same root-relative spelling as diff, even from a subdirectory.
+// Only a single tracked regular file (mode 100xxx) identifies the policy safely.
+func policyPath(config string) string {
+	out, err := exec.Command("git", "--literal-pathspecs", "ls-files", "--full-name", "--stage", "-z", "--", config).Output()
+	meta, path, ok := strings.Cut(string(out), "\t")
+	if err != nil || !ok || !strings.HasPrefix(meta, "100") || strings.Count(path, "\x00") != 1 {
+		return ""
+	}
+	return strings.TrimSuffix(path, "\x00")
+}
+
 func plan(rules map[string]rule, event, base, head, count, policy string) (map[string]decision, error) {
 	paths, fallback := changes(event, base, head)
 	if event == "pull_request" {
@@ -137,8 +148,12 @@ func plan(rules map[string]rule, event, base, head, count, policy string) (map[s
 			fallback = "large or incomplete PR comparison"
 		}
 		// A PR cannot use its own policy edit to skip required checks.
-		if slices.Contains(paths, policy) {
-			fallback = "policy changed"
+		if fallback == "" {
+			if path := policyPath(policy); path == "" {
+				fallback = "policy path unavailable"
+			} else if slices.Contains(paths, path) {
+				fallback = "policy changed"
+			}
 		}
 	}
 	result := make(map[string]decision, len(rules))

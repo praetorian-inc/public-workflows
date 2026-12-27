@@ -94,6 +94,10 @@ func TestCLI(t *testing.T) {
 	if err == nil || !strings.Contains(string(out), "--expected requires --compare-job") {
 		t.Fatalf("expected unpaired flag error, got %q (%v)", out, err)
 	}
+	out, err = exec.Command(bin, "--select-job=docs").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "--select-job requires --github-output") {
+		t.Fatalf("expected missing output error, got %q (%v)", out, err)
+	}
 }
 
 func TestComparison(t *testing.T) {
@@ -127,7 +131,11 @@ func fixtureRepo(t *testing.T) func(...string) string {
 	git("init", "-b", "fixture")
 	git("config", "user.name", "Test")
 	git("config", "user.email", "test@example.org")
-	git("commit", "--allow-empty", "-m", "base")
+	if err := os.WriteFile("policy.json", []byte(`{"go":{"include":["**/*.go"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "policy.json")
+	git("commit", "-m", "base")
 	return git
 }
 
@@ -146,29 +154,47 @@ func TestActionSelection(t *testing.T) {
 	policy := commit("policy.json", `{"go":{"include":["**/*.go","lifecycle.json"]}}`)
 	embedded := commit("lifecycle.json", "{}")
 	docs := commit("README.md", "Documentation")
+	if err := os.Mkdir("sub", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("policy.json", "link.json"); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "link.json")
+	absolute := filepath.Join(git("rev-parse", "--show-toplevel"), "policy.json")
 	for _, tc := range []struct {
-		head, key, count, skip string
+		head, key, count, dir, config, skip string
 	}{
-		{docs, "go", "1", "true"},
-		{embedded, "go", "1", "false"},
-		{policy, "go", "1", "false"},
-		{docs, "missing", "1", "false"},
-		{docs, "", "1", "false"},
-		{docs, "go", "0", "false"},
-		{docs, "go", "2", "false"},
-		{"HEAD", "go", "1", "false"},
+		{docs, "go", "1", ".", "policy.json", "true"},
+		{docs, "go", "1", "sub", "../policy.json", "true"},
+		{embedded, "go", "1", ".", "policy.json", "false"},
+		{policy, "go", "1", ".", "policy.json", "false"},
+		{policy, "go", "1", ".", "./policy.json", "false"},
+		{policy, "go", "1", ".", absolute, "false"},
+		{policy, "go", "1", "sub", "../policy.json", "false"},
+		{docs, "go", "1", ".", "link.json", "false"},
+		{docs, "missing", "1", ".", "policy.json", "false"},
+		{docs, "", "1", ".", "policy.json", "false"},
+		{docs, "go", "0", ".", "policy.json", "false"},
+		{docs, "go", "2", ".", "policy.json", "false"},
+		{"HEAD", "go", "1", ".", "policy.json", "false"},
 	} {
 		output := filepath.Join(t.TempDir(), "output")
-		cmd := exec.Command(bin, "--event=pull_request", "--config=policy.json", "--head", tc.head,
+		cmd := exec.Command(bin, "--event=pull_request", "--config", tc.config, "--head", tc.head,
 			"--pr-count", tc.count, "--select-job", tc.key, "--github-output", output)
+		cmd.Dir = tc.dir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%+v: %v %s", tc, err, out)
 		}
 		out, err := os.ReadFile(output)
 		plan, skip, _ := strings.Cut(string(out), "\n")
 		payload, ok := strings.CutPrefix(plan, "plan=")
-		if err != nil || !ok || !json.Valid([]byte(payload)) || skip != "skip="+tc.skip+"\n" {
+		var decisions map[string]decision
+		if err != nil || !ok || json.Unmarshal([]byte(payload), &decisions) != nil || skip != "skip="+tc.skip+"\n" {
 			t.Errorf("%+v: got %q (%v)", tc, out, err)
+		}
+		if tc.head == policy && decisions["go"].Reason != "policy changed" {
+			t.Errorf("%+v: expected policy change, got %s", tc, payload)
 		}
 	}
 }
@@ -203,12 +229,12 @@ func TestCommittedChanges(t *testing.T) {
 		{"pull_request", "", merge, "2", true, true},
 		{"pull_request", "", merge, "3001", true, true},
 	} {
-		got, err := plan(rules, tc.event, tc.base, tc.head, tc.count, ".github/ci-plan.json")
+		got, err := plan(rules, tc.event, tc.base, tc.head, tc.count, "policy.json")
 		if err != nil || got["compile"].Run != tc.compile || got["docs"].Run != tc.docs {
 			t.Errorf("%+v: got %+v, %v", tc, got, err)
 		}
 	}
-	if _, err := plan(rules, "pull_request", "", merge, "unknown", ".github/ci-plan.json"); err == nil {
+	if _, err := plan(rules, "pull_request", "", merge, "unknown", "policy.json"); err == nil {
 		t.Error("accepted malformed change count")
 	}
 

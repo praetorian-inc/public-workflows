@@ -320,7 +320,11 @@ jobs:
     needs: [preflight, test]
     # A job-level skip prevents matrix expansion and drops required platform names.
     # Allow a skipped Test dependency, but keep waiting for enabled tests to pass.
-    if: ${{ !cancelled() && !failure() && inputs.enable-build && inputs.build-cmd-path != '' }}
+    if: >-
+      !cancelled() && inputs.enable-build && inputs.build-cmd-path != '' &&
+      needs.preflight.result == 'success' &&
+      (needs.test.result == 'success' ||
+       (needs.test.result == 'skipped' && (!inputs.enable-test || needs.preflight.outputs.skip == 'true')))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
