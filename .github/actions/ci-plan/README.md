@@ -84,5 +84,5 @@ multi-commit push may require more history. Missing history, a failed or empty
 diff, a PR reporting zero or over 3,000 files, fewer paths than reported,
 or other events select all configured jobs. Malformed configuration or PR
 counts fail the command.
-To reproduce a PR, use `--event pull_request --head <merge-sha> --pr-count <count>`.
+To reproduce a pull request, use `--event pull_request --head <merge-sha> --pr-count <count>`.
 For a push, use `--event push --base <before-sha> --head <after-sha>`.
