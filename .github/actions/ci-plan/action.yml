@@ -20,6 +20,9 @@ outputs:
   skip:
     description: True only when the selected job can be skipped
     value: ${{ steps.select.outputs.skip }}
+  reason:
+    description: Reason for the selected job's decision, empty without a selection
+    value: ${{ steps.select.outputs.reason }}
 runs:
   using: composite
   steps:

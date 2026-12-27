@@ -74,7 +74,9 @@ reports its check name, but the jobs skip checkout, setup and compilation.
 All enabled checks run on other events, on policy edits, or if the job key,
 policy or a reliable comparison is unavailable. Preflight reads the policy
 from the PR merge commit and summarizes the decision without publishing
-matched paths. Duplicate JSON keys and unknown fields invalidate the policy.
+matched paths. The `ci-plan-reason` workflow output reports that reason and
+is empty if planning failed or was skipped. Duplicate JSON keys and unknown
+fields invalidate the policy.
 The planner sets up its own Go version. Application jobs keep using the caller's Go version.
 
 **All inputs** (all optional with sensible defaults):

@@ -289,7 +289,7 @@ func writeOutputs(path, selected string, result map[string]decision) error {
 		return err
 	}
 	d, ok := result[selected]
-	if !ok {
+	if !ok && selected != "" {
 		d = decision{Run: true, Reason: "job not configured"}
 	}
 	if selected != "" {
@@ -298,7 +298,7 @@ func writeOutputs(path, selected string, result map[string]decision) error {
 			return err
 		}
 	}
-	return appendOutput(path, fmt.Sprintf("plan=%s\nskip=%t", data, !d.Run))
+	return appendOutput(path, fmt.Sprintf("plan=%s\nskip=%t\nreason=%s", data, ok && !d.Run, d.Reason))
 }
 
 func main() {

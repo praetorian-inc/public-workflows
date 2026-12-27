@@ -133,6 +133,11 @@ on:
         type: boolean
         default: false
 
+    outputs:
+      ci-plan-reason:
+        description: "Reason for the planner's decision. Empty if planning failed or was skipped."
+        value: ${{ jobs.preflight.outputs.reason }}
+
     secrets:
       CODECOV_TOKEN:
         description: "Codecov project token. Only required when upload-coverage is true."
@@ -149,6 +154,7 @@ jobs:
       contents: read
     outputs:
       skip: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.skip == 'true' }}
+      reason: ${{ steps.plan.outcome == 'success' && steps.plan.outputs.skip != '' && steps.plan.outputs.reason || '' }}
     steps:
       - name: Harden Runner
         if: ${{ inputs.enable-harden-runner }}

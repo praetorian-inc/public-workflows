@@ -209,10 +209,11 @@ func TestActionSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			out, err := os.ReadFile(output)
-			plan, skip, _ := strings.Cut(string(out), "\n")
+			plan, selection, _ := strings.Cut(string(out), "\n")
 			payload, ok := strings.CutPrefix(plan, "plan=")
 			var decisions map[string]decision
-			if err != nil || !ok || json.Unmarshal([]byte(payload), &decisions) != nil || skip != fmt.Sprintf("skip=%t\n", tc.skip) {
+			want := fmt.Sprintf("skip=%t\nreason=%s\n", tc.skip, tc.reason)
+			if err != nil || !ok || json.Unmarshal([]byte(payload), &decisions) != nil || selection != want {
 				t.Fatalf("unexpected outputs %q (%v)", out, err)
 			}
 			if d := decisions["go"]; tc.key == "go" && (d.Run == tc.skip || d.Reason != tc.reason) {

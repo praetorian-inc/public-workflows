@@ -59,8 +59,8 @@ On PRs the planner reads a regular file from the merge commit being evaluated.
 Local and push comparisons use the working copy, so you can try rules
 before committing.
 
-Pass `select-job` to receive a `skip` output for one exact job key and a
-short reason in the step summary. Only a known job with a negative decision
+Pass `select-job` to receive `skip` and `reason` outputs for one exact job key.
+The step summary also reports the reason. Only a known job with a negative decision
 returns `true`. A PR editing the policy selects every job. If the committed
 policy is unavailable, selection reports a run for the requested job only.
 Without a selection, an unavailable policy is an error. Check the action's
