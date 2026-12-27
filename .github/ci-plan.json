@@ -1,0 +1,5 @@
+{
+  "go-minimal": {
+    "include": ["_test-fixtures/go-minimal/**", ".github/workflows/{go-ci,test-go-ci}.yml"]
+  }
+}

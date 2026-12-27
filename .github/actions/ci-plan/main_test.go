@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,13 +12,9 @@ import (
 )
 
 func TestRules(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rules.json")
 	config := `{"web":{"include":["web/**"],"exclude":["web/**/*.md","web/**/*.{spec,test}.{ts,tsx}"],
 		"always":["web/{assets,browser}/**/*.spec.ts","ci.yml"]}}`
-	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
-		t.Fatal(err)
-	}
-	rules, err := readRules(path)
+	rules, err := parseRules([]byte(config))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,57 +34,52 @@ func TestRules(t *testing.T) {
 }
 
 func TestInvalidRules(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rules.json")
 	for _, bad := range []string{
 		"{}", "null", `{"a":{}}`, `{"a":{"include":["["]}}`, `{"a":{"include":[""]}}`,
 		`{"a":{"include":["/src/**"]}}`, `{"a":{"include":["!docs/**"]}}`,
 		`{"a":{"include":["*"],"excude":["src"]}}`, `{"a":{"include":["*"]}} {}`,
+		`{"a":{"include":["*"]},"a":{"include":["docs/**"]}}`,
+		`{"a":{"include":["*"],"include":["docs/**"]}}`, `{"a":{"Include":["*"]}}`,
 	} {
-		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readRules(path); err == nil {
+		if _, err := parseRules([]byte(bad)); err == nil {
 			t.Errorf("accepted %s", bad)
 		}
 	}
 }
 
 func TestCLI(t *testing.T) {
-	dir := t.TempDir()
-	bin, summary := filepath.Join(dir, "ci-plan"), filepath.Join(dir, "summary")
+	bin := filepath.Join(t.TempDir(), "ci-plan")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
+	summary := filepath.Join(t.TempDir(), "summary")
 	t.Setenv("GITHUB_STEP_SUMMARY", summary)
-	if err := os.WriteFile(summary, []byte("Earlier result\n"), 0600); err != nil {
+	args := []string{"--config=testdata/jobs.json", "--event=workflow_dispatch"}
+	cmd := exec.Command(bin, append(args, "--compare-job=all", "--expected=run")...)
+	out, err := cmd.Output()
+	if err != nil || !json.Valid(out) || strings.Count(string(out), "\n") != 1 {
+		t.Fatalf("expected one line of JSON, got %q (%v)", out, err)
+	}
+	var stdout strings.Builder
+	if err := run(append(args, "--compare-job=docs", "--expected=skip"), &stdout); err != nil {
 		t.Fatal(err)
 	}
-	cli := func(job, expected string) *exec.Cmd {
-		return exec.Command(bin, "--config=testdata/jobs.json", "--event=workflow_dispatch",
-			"--compare-job", job, "--expected", expected)
-	}
-	for _, cmd := range []*exec.Cmd{cli("all", "run"), cli("docs", "skip")} {
-		out, err := cmd.Output()
-		if err != nil || !json.Valid(out) || strings.Count(string(out), "\n") != 1 {
-			t.Fatalf("expected one line of JSON, got %q (%v)", out, err)
-		}
+	if stdout.String() != string(out) {
+		t.Fatalf("comparison changed the plan: %s vs %s", out, stdout.String())
 	}
 	data, err := os.ReadFile(summary)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || strings.Count(string(data), "\n") != 2 ||
+		!strings.Contains(string(data), "**match**") || !strings.Contains(string(data), "**mismatch**") {
+		t.Fatalf("unexpected summary: %q (%v)", data, err)
 	}
-	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	if len(lines) != 3 || lines[0] != "Earlier result" ||
-		!strings.Contains(lines[1], "**match**") || !strings.Contains(lines[2], "**mismatch**") {
-		t.Fatalf("unexpected summary: %q", data)
-	}
-	out, err := cli("missing", "run").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), `missing comparison job "missing"`) {
-		t.Fatalf("expected missing job error, got %q (%v)", out, err)
-	}
-	out, err = cli("", "run").CombinedOutput()
-	if err == nil || !strings.Contains(string(out), "--expected requires --compare-job") {
-		t.Fatalf("expected unpaired flag error, got %q (%v)", out, err)
+	for arg, want := range map[string]string{
+		"--compare-job=missing": `missing comparison job "missing"`,
+		"--expected=run":        "--expected requires --compare-job",
+		"--select-job=docs":     "--select-job requires --github-output",
+	} {
+		if err := run(append(args, arg), io.Discard); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: got %v, want %s", arg, err, want)
+		}
 	}
 }
 
@@ -102,7 +95,8 @@ func TestComparison(t *testing.T) {
 	}
 }
 
-func TestCommittedChanges(t *testing.T) {
+func fixtureRepo(t *testing.T, policy string) func(...string) string {
+	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
@@ -120,7 +114,123 @@ func TestCommittedChanges(t *testing.T) {
 	git("init", "-b", "fixture")
 	git("config", "user.name", "Test")
 	git("config", "user.email", "test@example.org")
-	git("commit", "--allow-empty", "-m", "base")
+	if err := os.WriteFile("policy.json", []byte(policy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "policy.json")
+	git("commit", "-m", "base")
+	return git
+}
+
+func TestReliableCount(t *testing.T) {
+	for _, tc := range []struct {
+		reported uint64
+		paths    int
+		want     bool
+	}{
+		{0, 1, false}, {1, 1, true}, {1, 2, true}, {2, 1, false},
+		{3000, 3000, true}, {3001, 3001, false},
+	} {
+		if reliableCount(tc.reported, tc.paths) != tc.want {
+			t.Errorf("reported %d, found %d paths: want reliable=%t", tc.reported, tc.paths, tc.want)
+		}
+	}
+}
+
+func TestActionSelection(t *testing.T) {
+	git := fixtureRepo(t, `{"go":{"include":["**/*.go"]}}`)
+	if err := os.Symlink("policy.json", "link.json"); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "link.json")
+	git("commit", "-m", "link")
+	commit := func(path, text string) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", path)
+		git("commit", "-m", path)
+		return git("commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-p", "HEAD", "-m", "merge")
+	}
+	policy := commit("policy.json", `{"go":{"include":["**/*.go","lifecycle.json"]}}`)
+	embedded := commit("lifecycle.json", "{}")
+	docs := commit("README.md", "Documentation")
+	if err := os.Mkdir("sub", 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Every PR replay must ignore both newer commits and unstaged edits.
+	invalid := commit("policy.json", `{"go":{"include":["**"],"include":["docs/**"]}}`)
+	if err := os.WriteFile("policy.json", []byte("invalid working copy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("local.json", []byte(`{"go":{"include":["**/*.go"]}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("ambiguous policy", func(t *testing.T) {
+		output := filepath.Join(t.TempDir(), "output")
+		t.Setenv("GITHUB_STEP_SUMMARY", filepath.Join(t.TempDir(), "summary"))
+		err := run([]string{"--event=pull_request", "--config=policy.json", "--head", invalid,
+			"--pr-count=1", "--select-job=go", "--github-output", output}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("expected duplicate key error, got %v", err)
+		}
+		if _, err := os.Stat(output); !os.IsNotExist(err) {
+			t.Errorf("expected no outputs on failure, got %v", err)
+		}
+	})
+	absolute := filepath.Join(git("rev-parse", "--show-toplevel"), "policy.json")
+	for _, tc := range []struct {
+		name, head, config, key, reason string
+		skip                            bool
+	}{
+		{"docs", docs, "policy.json", "go", "no matching change", true},
+		{"docs from subdirectory", docs, "../policy.json", "go", "no matching change", true},
+		{"embedded data", embedded, "policy.json", "go", "matched", false},
+		{"policy", policy, "policy.json", "go", "policy changed", false},
+		{"dot prefix", policy, "./policy.json", "go", "policy changed", false},
+		{"absolute", policy, absolute, "go", "policy changed", false},
+		{"parent", policy, "../policy.json", "go", "policy changed", false},
+		{"symlink", docs, "link.json", "go", "policy unavailable", false},
+		{"untracked policy", docs, "local.json", "go", "policy unavailable", false},
+		{"unknown job", docs, "policy.json", "missing", "job not configured", false},
+		{"no selection", docs, "policy.json", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.HasPrefix(tc.config, "../") {
+				t.Chdir("sub")
+			}
+			output := filepath.Join(t.TempDir(), "output")
+			summary := filepath.Join(t.TempDir(), "summary")
+			t.Setenv("GITHUB_STEP_SUMMARY", summary)
+			args := []string{"--event=pull_request", "--config", tc.config, "--head", tc.head,
+				"--pr-count=1", "--select-job", tc.key, "--github-output", output}
+			if err := run(args, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			out, err := os.ReadFile(output)
+			plan, selection, _ := strings.Cut(string(out), "\n")
+			payload, ok := strings.CutPrefix(plan, "plan=")
+			var decisions map[string]decision
+			want := fmt.Sprintf("skip=%t\nreason=%s\n", tc.skip, tc.reason)
+			if err != nil || !ok || json.Unmarshal([]byte(payload), &decisions) != nil || selection != want {
+				t.Fatalf("unexpected outputs %q (%v)", out, err)
+			}
+			if d := decisions["go"]; tc.key == "go" && (d.Run == tc.skip || d.Reason != tc.reason) {
+				t.Errorf("unexpected decision %+v", d)
+			}
+			if tc.key != "" {
+				report, err := os.ReadFile(summary)
+				if err != nil || !strings.Contains(string(report), tc.reason) || strings.Contains(string(report), "lifecycle.json") {
+					t.Errorf("unexpected selection summary %q (%v)", report, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCommittedChanges(t *testing.T) {
+	git := fixtureRepo(t, `{"compile":{"include":["**/*.go"]},"docs":{"include":["*.txt"]}}`)
 	if err := os.WriteFile("a\nb.go", []byte("package x"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +241,6 @@ func TestCommittedChanges(t *testing.T) {
 	git("rm", "unit.txt")
 	git("commit", "-m", "remove")
 	merge := git("commit-tree", "HEAD^1^{tree}", "-p", "HEAD~3", "-p", "HEAD~1", "-m", "merge")
-	rules := map[string]rule{"compile": {Include: []string{"**/*.go"}}, "docs": {Include: []string{"*.txt"}}}
 	for _, tc := range []struct {
 		event, base, head, count string
 		compile, docs            bool
@@ -147,14 +256,14 @@ func TestCommittedChanges(t *testing.T) {
 		{"pull_request", "", "HEAD", "1", true, true},
 		{"pull_request", "", merge, "1", false, true},
 		{"pull_request", "", merge, "2", true, true},
-		{"pull_request", "", merge, "3001", true, true},
+		{"pull_request", "", merge, "0", true, true},
 	} {
-		got, err := plan(rules, tc.event, tc.base, tc.head, tc.count)
+		got, err := (request{event: tc.event, base: tc.base, head: tc.head, count: tc.count, config: "policy.json"}).plan()
 		if err != nil || got["compile"].Run != tc.compile || got["docs"].Run != tc.docs {
 			t.Errorf("%+v: got %+v, %v", tc, got, err)
 		}
 	}
-	if _, err := plan(rules, "pull_request", "", merge, "unknown"); err == nil {
+	if _, err := (request{event: "pull_request", head: merge, count: "unknown", config: "policy.json"}).plan(); err == nil {
 		t.Error("accepted malformed change count")
 	}
 
@@ -164,7 +273,7 @@ func TestCommittedChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir("sub")
-	paths, fallback := changes("local", "HEAD~3", "HEAD~2")
+	paths, fallback := changes("local", "HEAD~3", commit("HEAD~2"))
 	if len(paths) != 1 || paths[0] != "a\nb.go" {
 		t.Errorf("expected repository-relative paths, got %q (%s)", paths, fallback)
 	}
