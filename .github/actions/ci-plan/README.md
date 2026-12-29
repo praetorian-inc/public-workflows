@@ -86,3 +86,20 @@ or other events select all configured jobs. Malformed configuration or PR
 counts fail the command.
 To reproduce a PR, use `--event pull_request --head <merge-sha> --pr-count <count>`.
 For a push, use `--event push --base <before-sha> --head <after-sha>`.
+
+## Retry unverified changes on branch pushes
+
+Set `since-last-success: 'true'` to compare the current tree with the nearest
+first-parent commit covered by a successful push of this workflow on the same
+branch. This catches changes left untested by earlier failed or cancelled runs.
+An identical tree from an earlier successful push also counts as covered.
+Manual runs, other branches and the current run number cannot establish coverage.
+This option leaves other events and the default push behavior unchanged.
+
+Use it only when a successful push consistently covers the selected jobs.
+Grant the job `actions: read` and `contents: read`, install the GitHub CLI
+(`gh`) if needed and check out up to 51 commits with `fetch-depth: 51`.
+The planner queries up to 100 successful pushes and checks up to 50 ancestors
+available locally. Missing history, missing permissions or an unavailable API
+select all configured jobs. The CLI flag `--since-last-success` uses the
+current GitHub Actions run context and GitHub CLI authentication.
