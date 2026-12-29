@@ -76,6 +76,9 @@ func (r rule) decide(paths []string, fallback string) decision {
 	if fallback != "" {
 		return decision{Run: true, Reason: fallback}
 	}
+	if len(paths) == 0 {
+		return decision{Reason: "tree already passed"}
+	}
 	for _, path := range paths {
 		if matches(r.Always, path) || (matches(r.Include, path) && !matches(r.Exclude, path)) {
 			return decision{Run: true, Reason: "matched", Path: path}
@@ -149,6 +152,7 @@ func reliableCount(reported uint64, paths int) bool {
 
 type request struct {
 	event, base, head, count, config, selected string
+	sinceSuccess                               bool
 }
 
 func (q request) plan() (map[string]decision, error) {
@@ -177,7 +181,13 @@ func (q request) plan() (map[string]decision, error) {
 	if err != nil {
 		return nil, err
 	}
-	paths, fallback := changes(q.event, q.base, head)
+	var paths []string
+	var fallback string
+	if q.event == "push" && q.sinceSuccess {
+		paths, fallback = pushChanges(head)
+	} else {
+		paths, fallback = changes(q.event, q.base, head)
+	}
 	if q.event == "pull_request" && fallback == "" {
 		switch {
 		case !reliableCount(count, len(paths)):
@@ -243,6 +253,7 @@ func run(args []string, stdout io.Writer) error {
 	flags.StringVar(&q.config, "config", ".github/ci-plan.json", "repository job filters")
 	flags.StringVar(&q.event, "event", "local", "local, pull_request, push, or another event to run all jobs")
 	flags.StringVar(&q.base, "base", "", "base revision for a local comparison or previous tip for a push")
+	flags.BoolVar(&q.sinceSuccess, "since-last-success", false, "compare branch pushes against successful runs of the current workflow")
 	flags.StringVar(&q.head, "head", "HEAD", "end revision or PR merge commit")
 	flags.StringVar(&q.count, "pr-count", "", "reported changed-file count for pull_request")
 	flags.StringVar(&q.selected, "select-job", "", "job to use for the GitHub Actions skip output")
