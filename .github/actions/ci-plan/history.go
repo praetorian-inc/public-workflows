@@ -23,8 +23,14 @@ type workflowRun struct {
 	} `json:"head_commit"`
 }
 
+func gh(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "gh", args...).Output()
+}
+
 // Scope the query to this workflow. Manual runs can pass with different jobs.
-func pushChanges(head string) ([]string, string) {
+func pushChanges(head string, query func(...string) ([]byte, error)) ([]string, string) {
 	repo, ref := os.Getenv("GITHUB_REPOSITORY"), os.Getenv("GITHUB_REF")
 	branch, isBranch := strings.CutPrefix(ref, "refs/heads/")
 	file, ok := strings.CutPrefix(os.Getenv("GITHUB_WORKFLOW_REF"), repo+"/.github/workflows/")
@@ -35,12 +41,10 @@ func pushChanges(head string) ([]string, string) {
 		return nil, "push context unavailable"
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	endpoint := "repos/" + repo + "/actions/workflows/" + url.PathEscape(file) + "/runs"
-	data, err := exec.CommandContext(ctx, "gh", "api", "--method", "GET", endpoint,
+	data, err := query("api", "--method", "GET", endpoint,
 		"-f", "branch="+branch, "-f", "event=push", "-f", "status=success",
-		"-F", "per_page=100", "-F", "exclude_pull_requests=true").Output()
+		"-F", "per_page=100", "-F", "exclude_pull_requests=true")
 	if err != nil {
 		return nil, "workflow history unavailable"
 	}

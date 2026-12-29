@@ -184,7 +184,7 @@ func (q request) plan() (map[string]decision, error) {
 	var paths []string
 	var fallback string
 	if q.event == "push" && q.sinceSuccess {
-		paths, fallback = pushChanges(head)
+		paths, fallback = pushChanges(head, gh)
 	} else {
 		paths, fallback = changes(q.event, q.base, head)
 	}
