@@ -220,10 +220,9 @@ jobs:
             echo "::notice::No Go sources (go.mod or *.go) found anywhere in the repository — skipping gosec/govulncheck. The jobs pass; scanning resumes automatically once Go files are added."
           fi
 
-      # Local self-tests already select workflow and fixture changes with paths.
       - name: Check for Go changes
         id: check
-        if: github.event_name == 'pull_request' && github.repository != job.workflow_repository
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}

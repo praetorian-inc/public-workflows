@@ -1,7 +1,10 @@
 name: Test titus-scan.yml (self-test)
 
+# The local workflow requires security-events write even with uploads off.
+# Only run reviewed changes automatically.
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - '.github/workflows/titus-scan.yml'
       - '.github/workflows/test-titus-scan.yml'

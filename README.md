@@ -1456,7 +1456,7 @@ Add this `github-actions` update entry to each consumer repo's `.github/dependab
 ## Contributing
 
 1. Workflows in `.github/workflows/*.yml` must SHA-pin all `uses:` references. `ratchet lint` enforces this.
-2. The `test-*.yml` self-test harnesses exercise the reusables against `_test-fixtures/` on every PR — keep them passing. `test-go-ci.yml`, `test-go-sec.yml`, and `test-graphify-graph.yml` run against `go-minimal/`; `test-ts-ci.yml` runs against `ts-minimal/`; `test-go-release.yml` runs against `go-release/`; `test-ts-release.yml` runs its static checks (yaml-lint, SHA-pin, registry-guard unit) on every PR but gates the **write-scoped** end-to-end dry-run publish against `ts-release/` to `push`/`workflow_dispatch` only — so unreviewed PR code never runs with `packages`/`id-token`/`attestations: write` (use `workflow_dispatch` to validate a branch end-to-end pre-merge). (The `review-{claude,codex,gemini}.yml` workflows dogfood the AI reviewers on this repo's own PRs.)
+2. Keep the `test-*.yml` workflows passing. Go CI, Graphify and scanner tests use `_test-fixtures/go-minimal/`. TypeScript CI uses `ts-minimal/` and release tests use `go-release/` or `ts-release/`. PRs run read-only workflow validation. The scanner self-tests require `security-events: write` even with uploads disabled, so they run on relevant pushes to `main` or by manual dispatch. The TypeScript dry-run publish also limits write permissions to pushes and manual runs. Use `workflow_dispatch` to test a reviewed branch before merge.
 3. Tag new major versions (`vX.Y.Z`) after merge; consumers pin to the SHA of that tagged commit.
 
 ## Supply chain context
