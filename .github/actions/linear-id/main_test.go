@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestReference(t *testing.T) {
+func testReferences(t *testing.T, keys string) {
 	for _, tt := range []struct {
 		branch, title, body string
 		want                string
@@ -38,10 +38,10 @@ func TestReference(t *testing.T) {
 		{"", "", "Fixes https://linearXapp/p/issue/ENG-1", ""},
 		{"", "", "Refs http://linear.app/p/issue/ENG-1", "body: ENG-1"},
 		{"ENG-1, ENG-2", "", "", "branch name: ENG-1"},
-		{"İOT-1", "KEY-2", "", ""},
+		{"İOT-1", "", "", ""},
 	} {
 		pr := pullRequest{branch: tt.branch, title: tt.title, body: tt.body}
-		got, ok := pr.check("pull_request", "ENG LAB 13T\nAUTO ACCRC SAL KEY IOT", "")
+		got, ok := pr.check("pull_request", keys, "")
 		if tt.want == "" {
 			if ok || !strings.HasPrefix(got, "::error title=No Linear issue named::") {
 				t.Errorf("%+v: expected failure, got %q", tt, got)
@@ -82,6 +82,7 @@ func TestPolicy(t *testing.T) {
 		{[]string{"BODY=Fixes ENG-4"}, true, "body: ENG-4"},
 		{[]string{"GITHUB_EVENT_NAME=pull_request_target", "TEAM_KEYS=LAB\tabc", "BRANCH=abc-1"}, true, "branch name: abc-1"},
 		{[]string{"TEAM_KEYS=ABC", "BRANCH=ENG-1"}, false, "No Linear issue named"},
+		{[]string{"TEAM_KEYS=KEY", "TITLE=KEY-2"}, false, "No Linear issue named"},
 		{[]string{"EXEMPT_AUTHORS=dependabot[bot]", "AUTHOR=dependabot[bot]"}, true, "needs no Linear issue"},
 		{[]string{"EXEMPT_AUTHORS=dependabot[bot] renovate[bot]", "AUTHOR=renovate[bot]"}, true, "needs no Linear issue"},
 		{[]string{"EXEMPT_AUTHORS=dependabot[bot]", "AUTHOR=dependabot"}, false, "No Linear issue named"},
