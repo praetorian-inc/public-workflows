@@ -1,5 +1,5 @@
 name: Check the pull request for a Linear issue
-description: Check PR metadata offline with Go 1.25 or newer on PATH. No checkout or Linear token is needed.
+description: Check PR metadata offline with Go 1.27 or newer on PATH. No checkout or Linear token is needed.
 inputs:
   team-keys:
     description: Allowed Linear team keys
