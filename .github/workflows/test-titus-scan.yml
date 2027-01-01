@@ -1,0 +1,21 @@
+name: Test titus-scan.yml (self-test)
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/titus-scan.yml'
+      - '.github/workflows/test-titus-scan.yml'
+      - '_test-fixtures/go-minimal/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  scan:
+    uses: ./.github/workflows/titus-scan.yml
+    with:
+      scan-target: _test-fixtures/go-minimal
+      upload-sarif: false

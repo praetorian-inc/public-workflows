@@ -22,17 +22,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The reusable workflow declares upload permissions even when uploads are off.
 permissions:
   contents: read
+  actions: read
+  security-events: write
 
 jobs:
   call-go-sec-defaults:
     name: Call go-sec (defaults, SARIF off)
     uses: ./.github/workflows/go-sec.yml
-    permissions:
-      contents: read          # go-sec.yml preflight now uses the compare API + repo tree — contents:read only (no pull-requests:read). This job pins contents:read deliberately so the self-test proves go-sec is invocable by a narrow caller.
-      security-events: write  # gosec/govulncheck jobs statically declare it — grant even with upload-sarif:false, else startup_failure
-      actions: read           # required by codeql-action/upload-sarif metadata fetch
     with:
       working-directory: _test-fixtures/go-minimal
       upload-sarif: false
@@ -40,10 +39,6 @@ jobs:
   call-go-sec-gosec-only:
     name: Call go-sec (gosec only)
     uses: ./.github/workflows/go-sec.yml
-    permissions:
-      contents: read          # go-sec.yml preflight now uses the compare API + repo tree — contents:read only (no pull-requests:read). This job pins contents:read deliberately so the self-test proves go-sec is invocable by a narrow caller.
-      security-events: write  # gosec/govulncheck jobs statically declare it — grant even with upload-sarif:false, else startup_failure
-      actions: read           # required by codeql-action/upload-sarif metadata fetch
     with:
       working-directory: _test-fixtures/go-minimal
       enable-govulncheck: false
@@ -52,10 +47,6 @@ jobs:
   call-go-sec-govulncheck-only:
     name: Call go-sec (govulncheck only)
     uses: ./.github/workflows/go-sec.yml
-    permissions:
-      contents: read          # go-sec.yml preflight now uses the compare API + repo tree — contents:read only (no pull-requests:read). This job pins contents:read deliberately so the self-test proves go-sec is invocable by a narrow caller.
-      security-events: write  # gosec/govulncheck jobs statically declare it — grant even with upload-sarif:false, else startup_failure
-      actions: read           # required by codeql-action/upload-sarif metadata fetch
     with:
       working-directory: _test-fixtures/go-minimal
       enable-gosec: false

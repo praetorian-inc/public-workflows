@@ -109,6 +109,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   # Preflight: skip scanning if the PR only touches docs/images.
   # Always runs on push-to-main, schedule, and workflow_dispatch.
@@ -118,7 +121,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      should_scan: ${{ steps.check.outputs.should_scan }}
+      should_scan: ${{ steps.check.outputs.should_scan != 'false' }}
       visibility: ${{ steps.repo.outputs.visibility }}
     steps:
       - name: Harden Runner
@@ -146,21 +149,14 @@ jobs:
 
       - name: Check for scannable changes
         id: check
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eu
-
-          # Non-PR events always scan (push to main, schedule, workflow_dispatch).
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "should_scan=true" >> "$GITHUB_OUTPUT"
-            echo "✓ Non-PR event ($EVENT_NAME) — secrets scan will run."
-            exit 0
-          fi
 
           # Detect changed files via the commits compare API, which needs only
           # `contents: read`. The pulls/{n}/files API would need `pull-requests:
@@ -225,9 +221,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          # Intentionally "stable": Titus is a tool install, not a build target.
-          # Latest Go ensures compatibility with the pinned Titus version.
-          go-version: "stable"
+          go-version: '1.27.5'
           cache: false
 
       - name: Install Titus

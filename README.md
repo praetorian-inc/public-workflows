@@ -148,10 +148,10 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 |---|---|---|
 | `working-directory` | `.` | Working dir for multi-module repos |
 | `enable-gosec` | `true` | Run gosec SAST scanner |
-| `gosec-version` | `v2.22.11` | Pinned gosec version. Never use `latest` — floating `@latest` has historically broken consumers when new gosec releases require newer Go than the CI toolchain. |
+| `gosec-version` | `v2.31.0` | Exact gosec release compatible with the scanner toolchain. |
 | `gosec-args` | `-no-fail -fmt sarif -out gosec-results.sarif ./...` | Arguments passed to gosec. Defaults to observe-only. Override with e.g. `-severity=high -fmt sarif -out gosec-results.sarif ./...` to enforce. |
 | `enable-govulncheck` | `true` | Run govulncheck against the module |
-| `govulncheck-version` | `v1.1.4` | Pinned govulncheck module version |
+| `govulncheck-version` | `v1.11.0` | Pinned govulncheck module version |
 | `govulncheck-package` | `./...` | Package selector for govulncheck |
 | `upload-sarif` | `true` | Upload SARIF findings to the GitHub Security tab. **Auto-skipped on non-public repos** (code scanning needs a GHAS license there and would 403) unless `force-upload-private: true`. When uploaded, **the caller MUST grant both `security-events: write` and `actions: read`** — missing `actions: read` surfaces as "Resource not accessible by integration" on the upload step even though the scan itself succeeded (`codeql-action/upload-sarif` fetches workflow run metadata). Set `false` to run as CI-only checks without publishing to the Security tab. |
 | `force-upload-private` | `false` | Upload SARIF even on private/internal repos. Requires a GitHub Advanced Security license on the repo (the upload step 403s without it). |
@@ -160,14 +160,9 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 | `harden-runner-policy` | `audit` | `audit` (observe) or `block` (deny-by-default egress) |
 | `harden-runner-allowed-endpoints` | `""` | Newline-separated allowlist for block mode |
 
-**Pinned tool versions** (overridable via inputs above):
+**Scanner toolchain**
 
-| Tool | Default pin | Notes |
-|---|---|---|
-| `gosec` | v2.22.11 | Requires Go >= 1.24. Installed via `go install github.com/securego/gosec/v2/cmd/gosec@<version>` — the `securego/gosec` GitHub Action is not on the org allowlist, so we use a pinned `go install` instead. |
-| `govulncheck` | v1.1.4 | Requires Go >= 1.22. Installed via `go install golang.org/x/vuln/cmd/govulncheck@<version>`. |
-| `github/codeql-action/upload-sarif` | v4.35.2 | Used for SARIF upload to the Security tab (github-owned, always allowlisted). v4 runs on Node 24; v3 was on deprecated Node 20. |
-| `actions/setup-go` | SHA-pinned in the workflow, bumped by Dependabot | Uses `go-version: stable` — the tool binaries analyze source; they don't need to match the consumer's go.mod Go version. |
+`go-sec.yml` and `titus-scan.yml` use Go 1.27.5 and install the selected releases with `go install`. Both set `GOTOOLCHAIN=local` so a module requiring a newer compiler fails instead of downloading one. Dependabot updates the `actions/setup-go` SHA. Review compiler patches separately after the seven-day cooldown and update both workflows together. Govulncheck fetches vulnerability data independently.
 
 ### `go-auto-tag.yml` — Go semver auto-tagging on merge
 
