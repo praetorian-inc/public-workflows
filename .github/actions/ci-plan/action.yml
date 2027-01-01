@@ -32,13 +32,14 @@ runs:
     - name: Set up Go for ci-plan
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
       with:
-        go-version-file: ${{ github.action_path }}/go.mod
+        go-version: '1.27.5'
         cache: false
 
     - id: select
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        GOTOOLCHAIN: local
         GOWORK: 'off'
         CONFIG: ${{ inputs.config }}
         SELECT_JOB: ${{ inputs.select-job }}
@@ -46,15 +47,11 @@ runs:
         EXPECTED: ${{ inputs.expected }}
         BEFORE: ${{ github.event.before }}
         COUNT: ${{ github.event.pull_request.changed_files }}
-        SINCE_SUCCESS: ${{ inputs.since-last-success }}
+        SINCE_SUCCESS: ${{ inputs.since-last-success || 'false' }}
         GH_TOKEN: ${{ github.event_name == 'push' && inputs.since-last-success == 'true' && github.token || '' }}
-      run: |
-        set -euo pipefail
-        temp=$(mktemp -d)
-        trap 'rm -rf "$temp"' EXIT
-        go build -C "$GITHUB_ACTION_PATH" -mod=readonly -o "$temp/ci-plan" .
-        "$temp/ci-plan" --config="$CONFIG" --event="$GITHUB_EVENT_NAME" \
-          --head="$GITHUB_SHA" --base="$BEFORE" --pr-count="$COUNT" \
-          --since-last-success="${SINCE_SUCCESS:-false}" \
-          --compare-job="$JOB" --expected="$EXPECTED" \
-          --select-job="$SELECT_JOB" --github-output="$GITHUB_OUTPUT"
+      run: >-
+        go run -C "$GITHUB_ACTION_PATH" -mod=readonly .
+        --working-directory="$PWD" --config="$CONFIG" --event="$GITHUB_EVENT_NAME"
+        --head="$GITHUB_SHA" --base="$BEFORE" --pr-count="$COUNT"
+        --since-last-success="$SINCE_SUCCESS" --compare-job="$JOB" --expected="$EXPECTED"
+        --select-job="$SELECT_JOB" --github-output="$GITHUB_OUTPUT"
