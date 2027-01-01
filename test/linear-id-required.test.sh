@@ -96,7 +96,7 @@ want = {
 check("env: maps exactly the pull request fields and inputs the cases set", env == want, want, env)
 
 action = yaml.safe_load(open(sys.argv[3], encoding="utf-8"))
-go_env = next(s["env"] for s in action["runs"]["steps"] if s.get("run") == "go run .")
+go_env = next(s["env"] for s in action["runs"]["steps"] if s.get("id") == "check")
 del want["EVENT_NAME"]  # The action reads GitHub's built-in GITHUB_EVENT_NAME.
 check("Go action maps the same PR fields and inputs", want.items() <= go_env.items(), want, go_env)
 

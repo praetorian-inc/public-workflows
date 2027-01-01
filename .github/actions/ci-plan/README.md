@@ -6,7 +6,7 @@ permissions, and required checks. Keep private rules and fixtures in that repo.
 
 ## Try locally
 
-Build with Go 1.25 or newer from this directory, then run the binary at
+Build with Go 1.27 or newer from this directory, then run the binary at
 the root of the repository you want to check.
 
 ```sh
