@@ -45,7 +45,7 @@ command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required" >&2; e
 # ── Static contract: extract the real step ───────────────────────────────────
 section "Static contract — the step the cases run"
 
-python3 - "$WORKFLOW" "$WORKDIR" > "$WORKDIR/static.tsv" <<'PY' || { echo "ERROR: static extraction failed" >&2; exit 1; }
+python3 - "$WORKFLOW" "$WORKDIR" "$REPO_ROOT/.github/actions/linear-id/action.yml" > "$WORKDIR/static.tsv" <<'PY' || { echo "ERROR: static extraction failed" >&2; exit 1; }
 import pathlib
 import sys
 
@@ -94,6 +94,11 @@ want = {
     "EXEMPT_AUTHORS": "${{ inputs.exempt-authors }}",
 }
 check("env: maps exactly the pull request fields and inputs the cases set", env == want, want, env)
+
+action = yaml.safe_load(open(sys.argv[3], encoding="utf-8"))
+go_env = next(s["env"] for s in action["runs"]["steps"] if s.get("run") == "go run .")
+del want["EVENT_NAME"]  # The action reads GitHub's built-in GITHUB_EVENT_NAME.
+check("Go action maps the same PR fields and inputs", want.items() <= go_env.items(), want, go_env)
 
 keys = (inputs.get("team-keys") or {}).get("default") or ""
 check("team-keys has a default", bool(keys.strip()), "non-empty", keys)

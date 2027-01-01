@@ -10,7 +10,6 @@ import (
 )
 
 var teamKey = regexp.MustCompile(`^[A-Za-z0-9]+$`)
-var edges = regexp.MustCompile(`^[^[:alnum:]]|[^[:alnum:]]$`)
 
 // Linear's closing, non-closing and relation keywords must share a line with the ID.
 const keyword = `close|closes|closed|closing|fix|fixes|fixed|fixing|resolve|resolves|resolved|resolving|` +
@@ -67,7 +66,7 @@ func (pr pullRequest) check(event, teamKeys, exemptAuthors string) (string, bool
 }
 
 func (pr pullRequest) findIssue(keys []string) (string, string) {
-	id := `(?:` + strings.ToLower(strings.Join(keys, "|")) + `)-[0-9]+(?:$|[^[:alnum:]])`
+	id := `((?:` + strings.ToLower(strings.Join(keys, "|")) + `)-[0-9]+)(?:$|[^[:alnum:]])`
 	bare := regexp.MustCompile(`(?:^|[^[:alnum:]])` + id)
 	if match := firstMatch(bare, pr.branch); match != "" {
 		return "branch name", match
@@ -93,11 +92,11 @@ func firstMatch(pattern *regexp.Regexp, text string) string {
 			lower[i] = byte(unicode.ToLower(rune(b)))
 		}
 	}
-	match := pattern.FindIndex(lower)
+	match := pattern.FindSubmatchIndex(lower)
 	if match == nil {
 		return ""
 	}
-	return edges.ReplaceAllString(text[match[0]:match[1]], "")
+	return text[match[2]:match[3]]
 }
 
 const missingIssue = `::error title=No Linear issue named::This pull request names no Linear issue where Linear links from, so the issue will not move to Done when it merges.
