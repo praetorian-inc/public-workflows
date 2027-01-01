@@ -504,14 +504,14 @@ jobs:
           fi
 
       - name: Note govulncheck SARIF upload skipped
-        if: ${{ always() && inputs.upload-sarif && needs.preflight.outputs.visibility != 'public' && !inputs.force-upload-private }}
+        if: ${{ always() && steps.text.outcome != 'skipped' && inputs.upload-sarif && needs.preflight.outputs.visibility != 'public' && !inputs.force-upload-private }}
         env:
           VIS: ${{ needs.preflight.outputs.visibility }}
         run: |
           echo "::notice::govulncheck SARIF upload skipped — repository visibility is '$VIS' (not public; GitHub code scanning needs GHAS on private/internal repos). govulncheck ran in text mode; findings are in the job log above. Set fail-on-findings:true to gate the build, or enable GHAS and pass with:{ force-upload-private: true }."
 
       - name: Upload govulncheck SARIF
-        if: ${{ always() && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
+        if: ${{ always() && steps.sarif.outcome != 'skipped' && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
         uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225  # v4.35.2
         with:
           sarif_file: ${{ inputs.working-directory }}/govulncheck-results.sarif

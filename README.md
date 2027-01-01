@@ -160,11 +160,11 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 | `harden-runner-policy` | `audit` | `audit` (observe) or `block` (deny-by-default egress) |
 | `harden-runner-allowed-endpoints` | `""` | Newline-separated allowlist for block mode |
 
-**Scanner toolchain**
+#### Scanner toolchain
 
 `go-sec.yml` and `titus-scan.yml` use Go 1.27.5 with `GOTOOLCHAIN=local` to prevent Go from switching compilers. Before running Gosec, `go-sec.yml` checks the target module with `go list -m` so an incompatible Go requirement fails even in observe-only mode.
 
-The `gosec-result`, `govulncheck-result` and `titus-result` outputs report each scan step's outcome. A disabled or skipped scanner reports `skipped`.
+The `gosec-result` and `govulncheck-result` outputs report each scan step's outcome. A disabled or skipped scanner reports `skipped`.
 
 [Govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) checks the standard library of the scanner's Go toolchain. Its vulnerability database updates independently. If a fix requires a newer Go patch, upgrading the application's compiler alone won't clear the finding. Review the patch after the seven-day cooldown, update both workflows together, then bump the workflow SHA in callers. Dependabot manages the `actions/setup-go` SHA separately.
 
@@ -265,6 +265,8 @@ For `auto-tag-from-main`, trigger on `push: branches: [main]` and add `with: { r
 | `VERSION_BUMPER_PRIVATE_KEY` | only when `VERSION_BUMPER_APP_ID` is set | Private key for the App |
 
 ### `titus-scan.yml` — Titus secrets scan (language-agnostic)
+
+Titus uses the [pinned Go toolchain](#scanner-toolchain). The `titus-result` output reports the scan step’s outcome, including `skipped` when the scan does not run.
 
 Runs [Titus](https://github.com/praetorian-inc/titus) against the caller's repo to detect leaked secrets, credentials, and API keys. Language-agnostic — works on Go, TypeScript, Python, YAML, or any repo. Lives in its own reusable (separate from `go-sec.yml`) because secrets scanning applies to every repo and deserves independent blast radius. **Fail-closed by default** (`fail-on-findings: true`): a secret finding fails the build. Like `go-sec.yml`, SARIF is uploaded to the Security tab only on public repos (auto-skipped on private/internal unless `force-upload-private: true`); grant `security-events: write` + `actions: read` regardless of visibility — the job statically declares them (else `startup_failure`).
 

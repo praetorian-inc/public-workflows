@@ -31,7 +31,7 @@ jobs:
       upload-sarif: false
 
   call-go-sec-gosec-only:
-    name: Call go-sec (gosec only)
+    name: Call go-sec (gosec only, strict)
     uses: ./.github/workflows/go-sec.yml
     permissions:
       contents: read
@@ -40,6 +40,7 @@ jobs:
     with:
       working-directory: _test-fixtures/go-minimal
       enable-govulncheck: false
+      gosec-args: -fmt=json ./...
       upload-sarif: false
 
   call-go-sec-govulncheck-only:
