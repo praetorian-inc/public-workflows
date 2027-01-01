@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -30,9 +32,13 @@ func TestReference(t *testing.T) {
 		{"", "", "Follow-up (ENG-11215 and ENG-11213).", ""},
 		{"", "", "prefixes ENG-1", ""},
 		{"ſAL-1", "", "Fixeſ ENG-1", ""},
+		{"", "", "Fixes https://linearXapp/p/issue/ENG-1", ""},
+		{"", "", "Refs http://linear.app/p/issue/ENG-1", "body: Refs http://linear.app/p/issue/ENG-1"},
+		{"ENG-1, ENG-2", "", "", "branch name: ENG-1"},
+		{"İOT-1", "KEY-2", "", ""},
 	} {
 		pr := pullRequest{branch: tt.branch, title: tt.title, body: tt.body}
-		got, ok := pr.check("pull_request", "ENG LAB 13T\nAUTO ACCRC SAL", "")
+		got, ok := pr.check("pull_request", "ENG LAB 13T\nAUTO ACCRC SAL KEY IOT", "")
 		if tt.want == "" {
 			if ok || !strings.HasPrefix(got, "::error title=No Linear issue named::") {
 				t.Errorf("%+v: expected failure, got %q", tt, got)
@@ -59,25 +65,34 @@ func TestLinkingKeywords(t *testing.T) {
 }
 
 func TestPolicy(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "linear-id")
+	if out, err := exec.Command("go", "build", "-o", exe, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, out)
+	}
+
 	for _, tt := range []struct {
-		event, keys, exemptions, author, branch string
-		pass                                    bool
-		message                                 string
+		env     []string
+		pass    bool
+		message string
 	}{
-		{"pull_request_target", "ABC", "", "human", "abc-1", true, "branch name: abc-1"},
-		{"pull_request", "ABC", "", "human", "ENG-1", false, "No Linear issue named"},
-		{"pull_request", "ENG", "dependabot[bot]", "dependabot[bot]", "", true, "needs no Linear issue"},
-		{"pull_request", "ENG", "dependabot[bot] renovate[bot]", "renovate[bot]", "", true, "needs no Linear issue"},
-		{"pull_request", "ENG", "dependabot[bot]", "dependabot", "", false, "No Linear issue named"},
-		{"pull_request", "ENG", "", "dependabot[bot]", "", false, "No Linear issue named"},
-		{"push", "ENG", "bot", "bot", "ENG-1", false, "Call linear-id-required.yml from a pull_request trigger"},
-		{"pull_request", "EN.G", "bot", "bot", "", false, "team-keys holds 'EN.G'"},
-		{"pull_request", "ENG\r\nLAB", "", "human", "ENG-1", false, "team-keys holds"},
-		{"pull_request", "", "", "human", "ENG-1", false, "team-keys is empty"},
+		{[]string{"TITLE=ENG-3"}, true, "title: ENG-3"},
+		{[]string{"BODY=Fixes ENG-4"}, true, "body: Fixes ENG-4"},
+		{[]string{"GITHUB_EVENT_NAME=pull_request_target", "TEAM_KEYS=ABC", "BRANCH=abc-1"}, true, "branch name: abc-1"},
+		{[]string{"TEAM_KEYS=ABC", "BRANCH=ENG-1"}, false, "No Linear issue named"},
+		{[]string{"EXEMPT_AUTHORS=dependabot[bot]", "AUTHOR=dependabot[bot]"}, true, "needs no Linear issue"},
+		{[]string{"EXEMPT_AUTHORS=dependabot[bot] renovate[bot]", "AUTHOR=renovate[bot]"}, true, "needs no Linear issue"},
+		{[]string{"EXEMPT_AUTHORS=dependabot[bot]", "AUTHOR=dependabot"}, false, "No Linear issue named"},
+		{[]string{"AUTHOR=dependabot[bot]"}, false, "No Linear issue named"},
+		{[]string{"GITHUB_EVENT_NAME=push", "EXEMPT_AUTHORS=bot", "AUTHOR=bot", "BRANCH=ENG-1"}, false, "Call linear-id-required.yml from a pull_request trigger"},
+		{[]string{"TEAM_KEYS=EN.G", "EXEMPT_AUTHORS=bot", "AUTHOR=bot"}, false, "team-keys holds 'EN.G'"},
+		{[]string{"TEAM_KEYS=ENG\r\nLAB", "BRANCH=ENG-1"}, false, "team-keys holds"},
+		{[]string{"TEAM_KEYS=", "BRANCH=ENG-1"}, false, "team-keys is empty"},
 	} {
-		pr := pullRequest{author: tt.author, branch: tt.branch}
-		if got, ok := pr.check(tt.event, tt.keys, tt.exemptions); ok != tt.pass || !strings.Contains(got, tt.message) {
-			t.Errorf("%+v: got %q", tt, got)
+		cmd := exec.Command(exe)
+		cmd.Env = append([]string{"GITHUB_EVENT_NAME=pull_request", "TEAM_KEYS=ENG"}, tt.env...)
+		got, err := cmd.CombinedOutput()
+		if (err == nil) != tt.pass || !strings.Contains(string(got), tt.message) {
+			t.Errorf("%q: %v, got %q", tt.env, err, got)
 		}
 	}
 }
