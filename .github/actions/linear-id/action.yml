@@ -1,12 +1,13 @@
 name: Check the pull request for a Linear issue
-description: Check the event metadata without checking out the caller or querying Linear.
+description: Check PR metadata offline with Go 1.25 or newer on PATH. No checkout or Linear token is needed.
 inputs:
   team-keys:
     description: Allowed Linear team keys
     required: true
   exempt-authors:
-    description: GitHub logins that can open a PR without an issue
-    required: true
+    description: Space-separated GitHub logins allowed to open a PR without an issue
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
