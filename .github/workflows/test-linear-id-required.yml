@@ -9,6 +9,7 @@ on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
     paths:
+      - '.github/actions/linear-id/**'
       - '.github/workflows/linear-id-required.yml'
       - '.github/workflows/test-linear-id-required.yml'
       - 'test/linear-id-required.test.sh'
@@ -26,3 +27,20 @@ jobs:
     uses: ./.github/workflows/linear-id-required.yml
     permissions:
       contents: read
+
+  # Exercise the local action before the reusable workflow can pin a release.
+  linear-action:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - id: defaults
+        run: |
+          inputs=$(yq -o=json -I=0 '.on.workflow_call.inputs | map_values(.default)' .github/workflows/linear-id-required.yml)
+          echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/linear-id
+        with:
+          team-keys: ${{ fromJSON(steps.defaults.outputs.inputs).team-keys }}
+          exempt-authors: ${{ fromJSON(steps.defaults.outputs.inputs).exempt-authors }}
