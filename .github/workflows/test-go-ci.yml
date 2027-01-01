@@ -7,6 +7,8 @@ name: Test go-ci.yml (self-test)
 on:
   pull_request:
     paths:
+      - '.github/actions/ci-plan/**'
+      - '.github/ci-plan.json'
       - '.github/workflows/go-ci.yml'
       - '.github/workflows/test-go-ci.yml'
       - '_test-fixtures/go-minimal/**'
@@ -40,12 +42,28 @@ jobs:
     permissions:
       contents: read
     with:
+      ci-plan-job: go-minimal
       working-directory: _test-fixtures/go-minimal
       enable-lint: false
       build-cmd-path: ./cmd/minimal
-      build-binary-name: minimal
       build-matrix-os: '["linux"]'
       build-matrix-arch: '["amd64"]'
+
+  # A broken planner runs all enabled checks, which can otherwise leave this test green.
+  verify-plan:
+    name: Verify Go CI selection
+    needs: call-go-ci-lint-disabled
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.changed_files <= 3000
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Reject unexpected go-minimal result (${{ needs.call-go-ci-lint-disabled.outputs.ci-plan-reason || 'no decision' }})
+        if: >-
+          ${{ !contains(fromJSON('["matched", "no matching change", "policy changed"]'),
+                       needs.call-go-ci-lint-disabled.outputs.ci-plan-reason) }}
+        run: exit 1
 
   call-go-ci-no-build:
     name: Call go-ci (build disabled)

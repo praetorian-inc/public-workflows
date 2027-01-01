@@ -33,7 +33,6 @@ on:
       - 'test/claude-direct-review.test.sh'
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
-      - 'test/linear-id-required.test.sh'
       - 'test/dependabot-cooldown-org-gate.test.sh'
       - 'test/version-check.test.sh'
       - 'test/open-pr.test.js'
@@ -66,7 +65,6 @@ on:
       - 'test/claude-direct-review.test.sh'
       - 'test/workflow_contract.py'
       - 'test/review-round-cap.test.sh'
-      - 'test/linear-id-required.test.sh'
       - 'test/dependabot-cooldown-org-gate.test.sh'
       - 'test/version-check.test.sh'
       - 'test/open-pr.test.js'
@@ -94,7 +92,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Exercise the CI planner action
+        id: planner
+        uses: ./.github/actions/ci-plan
+        with:
+          config: .github/actions/ci-plan/testdata/jobs.json
+          select-job: docs
+          compare-job: all
+          expected: run
+
+      - name: Test CI planner with the toolchain set up by the action
+        run: go test -C .github/actions/ci-plan ./...
+
+      - name: Fail on missing decisions or an unexpected PR fallback
+        if: >-
+          ${{ !fromJSON(steps.planner.outputs.plan).all.run ||
+              !fromJSON(steps.planner.outputs.plan).docs.reason ||
+              steps.planner.outputs.skip != toJSON(!fromJSON(steps.planner.outputs.plan).docs.run) ||
+              (github.event_name == 'pull_request' &&
+               github.event.pull_request.changed_files > 0 &&
+               github.event.pull_request.changed_files <= 3000 &&
+               fromJSON(steps.planner.outputs.plan).all.reason != 'matched' &&
+               fromJSON(steps.planner.outputs.plan).all.reason != 'policy changed') }}
+        run: exit 1
 
       - name: Unit-test fetch-review-graph (ENG-5658)
         run: bash test/fetch-review-graph.test.sh
@@ -170,8 +193,8 @@ jobs:
       - name: Unit-test the reviewers' re-review cap in preflight
         run: bash test/review-round-cap.test.sh
 
-      - name: Unit-test the Linear issue id check (LAB-4594)
-        run: bash test/linear-id-required.test.sh
+      - name: Test the Linear issue action
+        run: go test -C .github/actions/linear-id ./...
 
       - name: Unit-test the Dependabot cooldown gate (ENG-12231)
         run: bash test/dependabot-cooldown-org-gate.test.sh
@@ -195,9 +218,6 @@ jobs:
       - name: Install actionlint
         env:
           ACTIONLINT_VERSION: "v1.7.7"
-        # `go install` drops the binary in $(go env GOPATH)/bin, which is NOT on the
-        # runner's PATH (no setup-go here) — so a later bare `actionlint` would exit 127
-        # "command not found". Append that bin dir to GITHUB_PATH so the gate step finds it.
         run: |
           go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"

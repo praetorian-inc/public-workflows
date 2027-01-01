@@ -1,0 +1,57 @@
+name: Plan CI jobs
+description: Compare committed trees using the caller's job filters.
+inputs:
+  working-directory:
+    description: Checkout containing the caller's Git history and policy
+    default: .
+  config:
+    description: Path to the caller's job filters
+    default: .github/ci-plan.json
+  select-job:
+    description: Optional job key for the skip output
+  since-last-success:
+    description: On branch pushes, compare with a successful push of this workflow on the same branch
+    default: 'false'
+  compare-job:
+    description: Optional job key to compare with an existing selector
+  expected:
+    description: Existing selector result (run, skip, true or false)
+outputs:
+  plan:
+    description: JSON decisions keyed by job name
+    value: ${{ steps.select.outputs.plan }}
+  skip:
+    description: True only when the selected job can be skipped
+    value: ${{ steps.select.outputs.skip }}
+  reason:
+    description: Reason for the selected job's decision, empty without a selection
+    value: ${{ steps.select.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - name: Set up Go for ci-plan
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+      with:
+        go-version: '1.27.5'
+        cache: false
+
+    - id: select
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GOTOOLCHAIN: local
+        GOWORK: 'off'
+        CONFIG: ${{ inputs.config }}
+        SELECT_JOB: ${{ inputs.select-job }}
+        JOB: ${{ inputs.compare-job }}
+        EXPECTED: ${{ inputs.expected }}
+        BEFORE: ${{ github.event.before }}
+        COUNT: ${{ github.event.pull_request.changed_files }}
+        SINCE_SUCCESS: ${{ inputs.since-last-success || 'false' }}
+        GH_TOKEN: ${{ github.event_name == 'push' && inputs.since-last-success == 'true' && github.token || '' }}
+      run: >-
+        go run -C "$GITHUB_ACTION_PATH" -mod=readonly .
+        --working-directory="$PWD" --config="$CONFIG" --event="$GITHUB_EVENT_NAME"
+        --head="$GITHUB_SHA" --base="$BEFORE" --pr-count="$COUNT"
+        --since-last-success="$SINCE_SUCCESS" --compare-job="$JOB" --expected="$EXPECTED"
+        --select-job="$SELECT_JOB" --github-output="$GITHUB_OUTPUT"

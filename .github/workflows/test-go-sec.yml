@@ -1,17 +1,10 @@
 name: Test go-sec.yml (self-test)
-# Self-test harness for the go-sec.yml reusable workflow.
-# On every PR that touches go-sec.yml or the test fixture, this workflow
-# invokes go-sec.yml locally against _test-fixtures/go-minimal and
-# confirms gosec + govulncheck paths run. This catches regressions before
-# consumers pull a new SHA.
-#
-# SARIF upload is disabled in self-test to keep the harness stateless — we
-# don't want self-test findings polluting public-workflows's own Security tab.
-# The SARIF upload path is still covered indirectly by consumer repos that
-# adopt the workflow with upload-sarif: true.
 
+# The local workflow requires security-events write even with uploads off.
+# Only run reviewed changes automatically.
 on:
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - '.github/workflows/go-sec.yml'
       - '.github/workflows/test-go-sec.yml'
@@ -30,33 +23,51 @@ jobs:
     name: Call go-sec (defaults, SARIF off)
     uses: ./.github/workflows/go-sec.yml
     permissions:
-      contents: read          # go-sec.yml preflight now uses the compare API + repo tree — contents:read only (no pull-requests:read). This job pins contents:read deliberately so the self-test proves go-sec is invocable by a narrow caller.
-      security-events: write  # gosec/govulncheck jobs statically declare it — grant even with upload-sarif:false, else startup_failure
-      actions: read           # required by codeql-action/upload-sarif metadata fetch
+      contents: read
+      actions: read
+      security-events: write
     with:
       working-directory: _test-fixtures/go-minimal
       upload-sarif: false
 
   call-go-sec-gosec-only:
-    name: Call go-sec (gosec only)
+    name: Call go-sec (gosec only, strict)
     uses: ./.github/workflows/go-sec.yml
     permissions:
-      contents: read          # go-sec.yml preflight now uses the compare API + repo tree — contents:read only (no pull-requests:read). This job pins contents:read deliberately so the self-test proves go-sec is invocable by a narrow caller.
-      security-events: write  # gosec/govulncheck jobs statically declare it — grant even with upload-sarif:false, else startup_failure
-      actions: read           # required by codeql-action/upload-sarif metadata fetch
+      contents: read
+      actions: read
+      security-events: write
     with:
       working-directory: _test-fixtures/go-minimal
       enable-govulncheck: false
+      gosec-args: -fmt=json ./...
       upload-sarif: false
 
   call-go-sec-govulncheck-only:
     name: Call go-sec (govulncheck only)
     uses: ./.github/workflows/go-sec.yml
     permissions:
-      contents: read          # go-sec.yml preflight now uses the compare API + repo tree — contents:read only (no pull-requests:read). This job pins contents:read deliberately so the self-test proves go-sec is invocable by a narrow caller.
-      security-events: write  # gosec/govulncheck jobs statically declare it — grant even with upload-sarif:false, else startup_failure
-      actions: read           # required by codeql-action/upload-sarif metadata fetch
+      contents: read
+      actions: read
+      security-events: write
     with:
       working-directory: _test-fixtures/go-minimal
       enable-gosec: false
       upload-sarif: false
+
+  verify:
+    name: Verify Go scanner selection
+    needs: [call-go-sec-defaults, call-go-sec-gosec-only, call-go-sec-govulncheck-only]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Fail if a scanner did not run as configured
+        if: >-
+          needs.call-go-sec-defaults.outputs.gosec-result != 'success' ||
+          needs.call-go-sec-defaults.outputs.govulncheck-result != 'success' ||
+          needs.call-go-sec-gosec-only.outputs.gosec-result != 'success' ||
+          needs.call-go-sec-gosec-only.outputs.govulncheck-result != 'skipped' ||
+          needs.call-go-sec-govulncheck-only.outputs.gosec-result != 'skipped' ||
+          needs.call-go-sec-govulncheck-only.outputs.govulncheck-result != 'success'
+        run: exit 1

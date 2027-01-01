@@ -45,6 +45,16 @@ if [ "${1:-}" = "api" ]; then
 fi
 if [ "${1:-}" = "run" ] && [ "${2:-}" = "list" ]; then
   if [ -f "$fix/run_list.fail" ]; then exit 1; fi
+  if [ -f "$fix/runs.json" ]; then
+    filter=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--jq" ]; then filter=$a; fi
+      prev=$a
+    done
+    jq -c "$filter" "$fix/runs.json"
+    exit
+  fi
   if [ -f "$fix/run_list" ]; then cat "$fix/run_list"; exit 0; fi
   exit 0
 fi
@@ -333,6 +343,23 @@ chmod u+w "$T/graphify-out"
   && [ "$(read_out "$T/github_output" skip_reason)" = "no-default-branch" ] \
   && ok "unwritable DEST skip still exits 0" \
   || bad "unwritable-skip" "rc=$(cat "$T/rc") present=$(read_out "$T/github_output" present) skip=$(read_out "$T/github_output" skip_reason)"
+
+section "14. a pull request's run is passed over for the newest push run"
+T="$WORKDIR/t14"
+mkdir -p "$T/fix/download"
+echo -n "main" > "$T/fix/default_branch"
+printf '%s' '[{"databaseId":111,"event":"pull_request","headSha":"1111111111111111111111111111111111111111","headBranch":"main","url":"u111","updatedAt":"2026-09-06T00:00:00Z"},{"databaseId":222,"event":"push","headSha":"2222222222222222222222222222222222222222","headBranch":"main","url":"u222","updatedAt":"2026-09-05T00:00:00Z"}]' > "$T/fix/runs.json"
+printf '%s\n' "fixture-graph" > "$T/fix/artifacts"
+valid_graph > "$T/fix/download/graph.json"
+export GH_FIXTURE="$T/fix"
+run_script "$T" >"$T/log" 2>"$T/err"
+echo "$?" > "$T/rc"
+[ "$(cat "$T/rc")" = "0" ] \
+  && [ "$(read_out "$T/github_output" present)" = "true" ] \
+  && [ "$(read_out "$T/github_output" run_id)" = "222" ] \
+  && [ "$(read_out "$T/github_output" head_sha)" = "2222222222222222222222222222222222222222" ] \
+  && ok "takes the push run's graph" \
+  || bad "pull request run passed over" "run_id=$(read_out "$T/github_output" run_id) present=$(read_out "$T/github_output" present) skip=$(read_out "$T/github_output" skip_reason) err=$(cat "$T/err")"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

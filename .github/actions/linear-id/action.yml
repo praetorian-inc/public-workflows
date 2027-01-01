@@ -1,0 +1,26 @@
+name: Check the pull request for a Linear issue
+description: Check PR metadata offline with Go 1.27 or newer on PATH. No checkout or Linear token is needed.
+inputs:
+  team-keys:
+    description: Allowed Linear team keys
+    required: true
+  exempt-authors:
+    description: Space-separated GitHub logins allowed to open a PR without an issue
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        GOTOOLCHAIN: local
+        GOPROXY: 'off'
+        GOWORK: 'off'
+        BRANCH: ${{ github.event.pull_request.head.ref }}
+        TITLE: ${{ github.event.pull_request.title }}
+        BODY: ${{ github.event.pull_request.body }}
+        AUTHOR: ${{ github.event.pull_request.user.login }}
+        TEAM_KEYS: ${{ inputs.team-keys }}
+        EXEMPT_AUTHORS: ${{ inputs.exempt-authors }}
+      run: go run .
