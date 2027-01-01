@@ -1,8 +1,5 @@
-# Operator-dispatched REPLAY path for leaderboard metrics. The live caller —
-# named leaderboard-metrics-caller.yml in this repo, because
-# leaderboard-metrics.yml here is the reusable itself — fires only on a real
-# `pull_request_target: closed` event and never retries, so PRs that merged
-# before this repo was onboarded 2026-08-16 (ENG-6504) have no metrics at all.
+# Replay merged PRs with confirmed missing metrics, including fork PRs
+# whose live run could not start or obtain an OIDC token.
 #
 # ⚠ The `uses:` pin is COUPLED TO PROD IAM: the LeaderboardMetricsRole trust
 # list names the CALLED reusable at this exact SHA, so bumping it alone fails

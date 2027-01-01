@@ -54,31 +54,7 @@
 # @refs/heads/main job_workflow_ref entry (all callers are SHA-pinned) —
 # were deleted from guard's template.yml in guard PR #6664.
 #
-# Caller template (drop in .github/workflows/leaderboard-metrics.yml):
-#
-#   name: Leaderboard Metrics
-#   on:
-#     pull_request_target:
-#       types: [closed]
-#   permissions:
-#     contents: read
-#     pull-requests: read
-#     id-token: write
-#   jobs:
-#     metrics:
-#       uses: praetorian-inc/public-workflows/.github/workflows/leaderboard-metrics.yml@c351826e6de27cadeb5b32ce81157355b283518b # v2.16.3
-#       with:
-#         capability_map: '[]'
-#
-# Caller repo one-time setup:
-#   - A "leaderboard" GitHub environment (no protection rules needed).
-#   - NOTHING ELSE. Do NOT apply the Actions OIDC sub-claim customization
-#     (PUT /repos/{owner}/{repo}/actions/oidc/customization/sub) — the IAM
-#     trust matches the DEFAULT sub, and the customization breaks Dependabot
-#     repo-wide (see CALLER-ORG BOUNDARY history above). If a repo still has
-#     one from the pre-2026-07-10 onboarding, revert it:
-#       PUT /repos/{owner}/{repo}/actions/oidc/customization/sub
-#       {"use_default": true}
+# See README.md under leaderboard-metrics.yml for the caller, setup and fork replay.
 #
 # Org-level variables (visibility: all repositories):
 #   ENGINEER_EMAIL_MAP               — JSON: GitHub login → @praetorian.com email
@@ -168,10 +144,8 @@ jobs:
           # egress-bypass path too (same posture as changelog-scan.yml).
           disable-sudo-and-containers: true
 
-      # Check out the CALLER repo's BASE ref (pull_request_target semantics) —
-      # PR head code is never executed; the head SHA is fetched below as diff
-      # DATA only. Credentials persist because the fetch step below needs them
-      # on internal/private caller repos.
+      # Checkout follows the caller's event ref. The PR head is fetched only
+      # for diff data. Private and internal repos need credentials for that fetch.
       - name: Checkout caller repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
