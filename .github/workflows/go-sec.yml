@@ -60,6 +60,11 @@ name: Go Sec (Callable)
 
 on:
   workflow_call:
+    outputs:
+      gosec-result:
+        value: ${{ jobs.gosec.outputs.scan || 'skipped' }}
+      govulncheck-result:
+        value: ${{ jobs.govulncheck.outputs.scan || 'skipped' }}
     inputs:
       working-directory:
         description: "Working directory for the Go module (useful for multi-module repos)."
@@ -74,10 +79,10 @@ on:
         default: true
 
       gosec-version:
-        description: "Pinned gosec version (e.g. v2.22.11). Never use 'latest' — @latest has historically broken consumers when new gosec releases require newer Go than the CI toolchain provides."
+        description: "Exact gosec release compatible with the workflow's Go toolchain."
         required: false
         type: string
-        default: "v2.22.11"
+        default: "v2.31.0"
 
       gosec-args:
         description: "Arguments passed to gosec. Defaults to observe-only (never fails the job) with SARIF output. Override to enforce: e.g. '-severity=high -fmt sarif -out gosec-results.sarif ./...'."
@@ -95,7 +100,7 @@ on:
         description: "Pinned govulncheck module version (golang.org/x/vuln/cmd/govulncheck@<version>)."
         required: false
         type: string
-        default: "v1.1.4"
+        default: "v1.11.0"
 
       govulncheck-package:
         description: "Go package selector passed to govulncheck."
@@ -142,6 +147,10 @@ on:
 permissions:
   contents: read
 
+env:
+  GO_VERSION: '1.27.5'
+  GOTOOLCHAIN: local
+
 jobs:
   # Preflight: skip security scanning if the PR has no Go-relevant changes.
   # Always runs on push-to-main, schedule, and workflow_dispatch — weekly
@@ -152,7 +161,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      has_go: ${{ steps.check.outputs.has_go }}
+      has_go: ${{ steps.check.outputs.has_go != 'false' }}
       has_go_sources: ${{ steps.gosrc.outputs.has_go_sources }}
       visibility: ${{ steps.repo.outputs.visibility }}
     steps:
@@ -218,21 +227,14 @@ jobs:
 
       - name: Check for Go changes
         id: check
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
           REPO: ${{ github.repository }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -eu
-
-          # Non-PR events (push to main, schedule, workflow_dispatch) always run.
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "has_go=true" >> "$GITHUB_OUTPUT"
-            echo "✓ Non-PR event ($EVENT_NAME) — security scan will run."
-            exit 0
-          fi
 
           # Detect changed files via the commits compare API, which needs only
           # `contents: read`. The pulls/{n}/files API would need `pull-requests:
@@ -280,6 +282,8 @@ jobs:
   gosec:
     name: Gosec
     needs: preflight
+    outputs:
+      scan: ${{ steps.scan.outcome }}
     if: needs.preflight.outputs.has_go == 'true' && needs.preflight.outputs.has_go_sources == 'true' && inputs.enable-gosec
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -310,11 +314,13 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          # Intentionally "stable" (not go-version-file): security scanners
-          # should run against the latest Go toolchain for up-to-date vuln DB
-          # and tool compatibility. go-ci.yml pins to go.mod for build fidelity.
-          go-version: "stable"
+          go-version: ${{ env.GO_VERSION }}
           cache: false
+
+      # Gosec's -no-fail also hides module loading errors.
+      - name: Check module compatibility with the pinned Go version
+        working-directory: ${{ inputs.working-directory }}
+        run: go list -m
 
       - name: Install gosec
         env:
@@ -322,6 +328,7 @@ jobs:
         run: go install "github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}"
 
       - name: Run gosec
+        id: scan
         working-directory: ${{ inputs.working-directory }}
         shell: bash
         env:
@@ -360,7 +367,7 @@ jobs:
 
       # Announce (don't silently swallow) when upload is skipped on a non-public repo.
       - name: Note gosec SARIF upload skipped
-        if: ${{ always() && inputs.upload-sarif && needs.preflight.outputs.visibility != 'public' && !inputs.force-upload-private }}
+        if: ${{ always() && steps.scan.outcome != 'skipped' && inputs.upload-sarif && needs.preflight.outputs.visibility != 'public' && !inputs.force-upload-private }}
         env:
           VIS: ${{ needs.preflight.outputs.visibility }}
         run: |
@@ -370,7 +377,7 @@ jobs:
       # scanning is free) or a private repo that opted in via force-upload-private.
       # Prevents the GHAS 403 that turns a clean private-repo scan into a false-red.
       - name: Upload gosec SARIF
-        if: ${{ always() && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
+        if: ${{ always() && steps.scan.outcome != 'skipped' && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
         uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225  # v4.35.2
         with:
           sarif_file: ${{ inputs.working-directory }}/gosec-results.sarif
@@ -379,6 +386,8 @@ jobs:
   govulncheck:
     name: Govulncheck
     needs: preflight
+    outputs:
+      scan: ${{ steps.sarif.outcome == 'skipped' && steps.text.outcome || steps.sarif.outcome }}
     if: needs.preflight.outputs.has_go == 'true' && needs.preflight.outputs.has_go_sources == 'true' && inputs.enable-govulncheck
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -404,8 +413,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
-          # Intentionally "stable" — see gosec job above for rationale.
-          go-version: "stable"
+          go-version: ${{ env.GO_VERSION }}
           cache: false
 
       - name: Install govulncheck
@@ -417,6 +425,7 @@ jobs:
       # repo, or private repo that opted in via force-upload-private). Otherwise
       # the text-mode step below runs instead — its findings surface in the log.
       - name: Run govulncheck (SARIF)
+        id: sarif
         if: ${{ inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
         working-directory: ${{ inputs.working-directory }}
         shell: bash
@@ -471,6 +480,7 @@ jobs:
       # GHAS, or upload-sarif:false). Findings print to the job log — the finding
       # surface when the Security tab is unavailable.
       - name: Run govulncheck (text)
+        id: text
         if: ${{ !(inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private)) }}
         working-directory: ${{ inputs.working-directory }}
         shell: bash
@@ -494,14 +504,14 @@ jobs:
           fi
 
       - name: Note govulncheck SARIF upload skipped
-        if: ${{ always() && inputs.upload-sarif && needs.preflight.outputs.visibility != 'public' && !inputs.force-upload-private }}
+        if: ${{ always() && steps.text.outcome != 'skipped' && inputs.upload-sarif && needs.preflight.outputs.visibility != 'public' && !inputs.force-upload-private }}
         env:
           VIS: ${{ needs.preflight.outputs.visibility }}
         run: |
           echo "::notice::govulncheck SARIF upload skipped — repository visibility is '$VIS' (not public; GitHub code scanning needs GHAS on private/internal repos). govulncheck ran in text mode; findings are in the job log above. Set fail-on-findings:true to gate the build, or enable GHAS and pass with:{ force-upload-private: true }."
 
       - name: Upload govulncheck SARIF
-        if: ${{ always() && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
+        if: ${{ always() && steps.sarif.outcome != 'skipped' && inputs.upload-sarif && (needs.preflight.outputs.visibility == 'public' || inputs.force-upload-private) }}
         uses: github/codeql-action/upload-sarif@95e58e9a2cdfd71adc6e0353d5c52f41a045d225  # v4.35.2
         with:
           sarif_file: ${{ inputs.working-directory }}/govulncheck-results.sarif

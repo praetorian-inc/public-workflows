@@ -1,0 +1,37 @@
+name: Test titus-scan.yml (self-test)
+
+# The local workflow requires security-events write even with uploads off.
+# Only run reviewed changes automatically.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/titus-scan.yml'
+      - '.github/workflows/test-titus-scan.yml'
+      - '_test-fixtures/go-minimal/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    uses: ./.github/workflows/titus-scan.yml
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    with:
+      scan-target: _test-fixtures/go-minimal
+      upload-sarif: false
+
+  verify:
+    name: Verify Titus ran
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Fail if the Titus scan did not succeed
+        if: needs.scan.outputs.titus-result != 'success'
+        run: exit 1

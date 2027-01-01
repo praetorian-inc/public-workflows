@@ -148,10 +148,10 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 |---|---|---|
 | `working-directory` | `.` | Working dir for multi-module repos |
 | `enable-gosec` | `true` | Run gosec SAST scanner |
-| `gosec-version` | `v2.22.11` | Pinned gosec version. Never use `latest` — floating `@latest` has historically broken consumers when new gosec releases require newer Go than the CI toolchain. |
+| `gosec-version` | `v2.31.0` | Exact gosec release compatible with the scanner toolchain. |
 | `gosec-args` | `-no-fail -fmt sarif -out gosec-results.sarif ./...` | Arguments passed to gosec. Defaults to observe-only. Override with e.g. `-severity=high -fmt sarif -out gosec-results.sarif ./...` to enforce. |
 | `enable-govulncheck` | `true` | Run govulncheck against the module |
-| `govulncheck-version` | `v1.1.4` | Pinned govulncheck module version |
+| `govulncheck-version` | `v1.11.0` | Pinned govulncheck module version |
 | `govulncheck-package` | `./...` | Package selector for govulncheck |
 | `upload-sarif` | `true` | Upload SARIF findings to the GitHub Security tab. **Auto-skipped on non-public repos** (code scanning needs a GHAS license there and would 403) unless `force-upload-private: true`. When uploaded, **the caller MUST grant both `security-events: write` and `actions: read`** — missing `actions: read` surfaces as "Resource not accessible by integration" on the upload step even though the scan itself succeeded (`codeql-action/upload-sarif` fetches workflow run metadata). Set `false` to run as CI-only checks without publishing to the Security tab. |
 | `force-upload-private` | `false` | Upload SARIF even on private/internal repos. Requires a GitHub Advanced Security license on the repo (the upload step 403s without it). |
@@ -160,14 +160,13 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 | `harden-runner-policy` | `audit` | `audit` (observe) or `block` (deny-by-default egress) |
 | `harden-runner-allowed-endpoints` | `""` | Newline-separated allowlist for block mode |
 
-**Pinned tool versions** (overridable via inputs above):
+#### Scanner toolchain
 
-| Tool | Default pin | Notes |
-|---|---|---|
-| `gosec` | v2.22.11 | Requires Go >= 1.24. Installed via `go install github.com/securego/gosec/v2/cmd/gosec@<version>` — the `securego/gosec` GitHub Action is not on the org allowlist, so we use a pinned `go install` instead. |
-| `govulncheck` | v1.1.4 | Requires Go >= 1.22. Installed via `go install golang.org/x/vuln/cmd/govulncheck@<version>`. |
-| `github/codeql-action/upload-sarif` | v4.35.2 | Used for SARIF upload to the Security tab (github-owned, always allowlisted). v4 runs on Node 24; v3 was on deprecated Node 20. |
-| `actions/setup-go` | SHA-pinned in the workflow, bumped by Dependabot | Uses `go-version: stable` — the tool binaries analyze source; they don't need to match the consumer's go.mod Go version. |
+`go-sec.yml` and `titus-scan.yml` use Go 1.27.5 with `GOTOOLCHAIN=local` to prevent Go from switching compilers. Before running Gosec, `go-sec.yml` checks the target module with `go list -m` so an incompatible Go requirement fails even in observe-only mode.
+
+The `gosec-result` and `govulncheck-result` outputs report each scan step's outcome. A disabled or skipped scanner reports `skipped`.
+
+[Govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) checks the standard library of the scanner's Go toolchain. Its vulnerability database updates independently. If a fix requires a newer Go patch, upgrading the application's compiler alone won't clear the finding. Review the patch after the seven-day cooldown, update both workflows together, then bump the workflow SHA in callers. Dependabot manages the `actions/setup-go` SHA separately.
 
 ### `go-auto-tag.yml` — Go semver auto-tagging on merge
 
@@ -266,6 +265,8 @@ For `auto-tag-from-main`, trigger on `push: branches: [main]` and add `with: { r
 | `VERSION_BUMPER_PRIVATE_KEY` | only when `VERSION_BUMPER_APP_ID` is set | Private key for the App |
 
 ### `titus-scan.yml` — Titus secrets scan (language-agnostic)
+
+Titus uses the [pinned Go toolchain](#scanner-toolchain). The `titus-result` output reports the scan step’s outcome, including `skipped` when the scan does not run.
 
 Runs [Titus](https://github.com/praetorian-inc/titus) against the caller's repo to detect leaked secrets, credentials, and API keys. Language-agnostic — works on Go, TypeScript, Python, YAML, or any repo. Lives in its own reusable (separate from `go-sec.yml`) because secrets scanning applies to every repo and deserves independent blast radius. **Fail-closed by default** (`fail-on-findings: true`): a secret finding fails the build. Like `go-sec.yml`, SARIF is uploaded to the Security tab only on public repos (auto-skipped on private/internal unless `force-upload-private: true`); grant `security-events: write` + `actions: read` regardless of visibility — the job statically declares them (else `startup_failure`).
 
@@ -1461,7 +1462,7 @@ Add this `github-actions` update entry to each consumer repo's `.github/dependab
 ## Contributing
 
 1. Workflows in `.github/workflows/*.yml` must SHA-pin all `uses:` references. `ratchet lint` enforces this.
-2. The `test-*.yml` self-test harnesses exercise the reusables against `_test-fixtures/` on every PR — keep them passing. `test-go-ci.yml`, `test-go-sec.yml`, and `test-graphify-graph.yml` run against `go-minimal/`; `test-ts-ci.yml` runs against `ts-minimal/`; `test-go-release.yml` runs against `go-release/`; `test-ts-release.yml` runs its static checks (yaml-lint, SHA-pin, registry-guard unit) on every PR but gates the **write-scoped** end-to-end dry-run publish against `ts-release/` to `push`/`workflow_dispatch` only — so unreviewed PR code never runs with `packages`/`id-token`/`attestations: write` (use `workflow_dispatch` to validate a branch end-to-end pre-merge). (The `review-{claude,codex,gemini}.yml` workflows dogfood the AI reviewers on this repo's own PRs.)
+2. Keep the `test-*.yml` workflows passing. Go CI, Graphify and scanner tests use `_test-fixtures/go-minimal/`. TypeScript CI uses `ts-minimal/` and release tests use `go-release/` or `ts-release/`. PRs run read-only workflow validation. The scanner self-tests require `security-events: write` even with uploads disabled, so they run on relevant pushes to `main` or by manual dispatch. The TypeScript dry-run publish also limits write permissions to pushes and manual runs. Use `workflow_dispatch` to test a reviewed branch before merge.
 3. Tag new major versions (`vX.Y.Z`) after merge; consumers pin to the SHA of that tagged commit.
 
 ## Supply chain context
