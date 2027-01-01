@@ -195,6 +195,9 @@ jobs:
       - name: Unit-test the reviewers' re-review cap in preflight
         run: bash test/review-round-cap.test.sh
 
+      - name: Test the Linear issue action
+        run: go test -C .github/actions/linear-id ./...
+
       - name: Unit-test the Linear issue id check (LAB-4594)
         run: bash test/linear-id-required.test.sh
 
