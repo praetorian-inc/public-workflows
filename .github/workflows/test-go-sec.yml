@@ -17,13 +17,15 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
-  security-events: write
 
 jobs:
   call-go-sec-defaults:
     name: Call go-sec (defaults, SARIF off)
     uses: ./.github/workflows/go-sec.yml
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
     with:
       working-directory: _test-fixtures/go-minimal
       upload-sarif: false
@@ -31,6 +33,10 @@ jobs:
   call-go-sec-gosec-only:
     name: Call go-sec (gosec only)
     uses: ./.github/workflows/go-sec.yml
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
     with:
       working-directory: _test-fixtures/go-minimal
       enable-govulncheck: false
@@ -39,6 +45,10 @@ jobs:
   call-go-sec-govulncheck-only:
     name: Call go-sec (govulncheck only)
     uses: ./.github/workflows/go-sec.yml
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
     with:
       working-directory: _test-fixtures/go-minimal
       enable-gosec: false

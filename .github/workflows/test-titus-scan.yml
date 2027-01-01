@@ -13,12 +13,14 @@ on:
 
 permissions:
   contents: read
-  actions: read
-  security-events: write
 
 jobs:
   scan:
     uses: ./.github/workflows/titus-scan.yml
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
     with:
       scan-target: _test-fixtures/go-minimal
       upload-sarif: false
