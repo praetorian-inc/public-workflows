@@ -25,7 +25,7 @@ From the caller's root, use Go 1.27 or newer and point `-C` at the planner direc
 
 ```sh
 GOWORK=off go run -C /path/to/public-workflows/.github/actions/ci-plan -mod=readonly . \
-  --working-directory="$PWD" --base="$(git merge-base origin/main HEAD)" --head=HEAD
+  --working-directory="$PWD" --base="$(git merge-base origin/main HEAD)"
 ```
 
 Paths are relative to the repository root, even when Git's `diff.relative`
