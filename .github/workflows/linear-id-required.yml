@@ -82,92 +82,14 @@ jobs:
           egress-policy: ${{ inputs.harden-runner-policy }}
           disable-sudo-and-containers: true
 
-      # The branch name, title and body are written by the pull request's
-      # author, so every value reaches the script through env:, never ${{ }}.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+
       - name: Check the pull request names a Linear issue
         id: check
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BRANCH: ${{ github.event.pull_request.head.ref }}
-          TITLE: ${{ github.event.pull_request.title }}
-          BODY: ${{ github.event.pull_request.body }}
-          AUTHOR: ${{ github.event.pull_request.user.login }}
-          TEAM_KEYS: ${{ inputs.team-keys }}
-          EXEMPT_AUTHORS: ${{ inputs.exempt-authors }}
-        run: |
-          set -f  # the lists below are split on whitespace; [bot] must not glob
-          export LC_ALL=C  # ids are ASCII; the same character classes here and in the test
-
-          case "$EVENT_NAME" in
-            pull_request|pull_request_target) ;;
-            *)
-              echo "::error::Call linear-id-required.yml from a pull_request trigger. This run is a ${EVENT_NAME} event, which has no pull request to read."
-              exit 1
-              ;;
-          esac
-
-          keys=""
-          for key in $TEAM_KEYS; do
-            case "$key" in
-              *[!A-Za-z0-9]*)
-                echo "::error::team-keys holds '${key}'. A Linear team key is letters and digits only."
-                exit 1
-                ;;
-            esac
-            keys="${keys:+${keys}|}${key}"
-          done
-          if [ -z "$keys" ]; then
-            echo "::error::team-keys is empty."
-            exit 1
-          fi
-
-          for exempt in $EXEMPT_AUTHORS; do
-            if [ "$AUTHOR" = "$exempt" ]; then
-              echo "Opened by ${AUTHOR}, which needs no Linear issue."
-              exit 0
-            fi
-          done
-
-          id="(${keys})-[0-9]+"
-          after='([^[:alnum:]]|$)'
-          bare='(^|[^[:alnum:]])'"${id}${after}"
-          # Linear's magic words (https://linear.app/docs/github): closing,
-          # non-closing and relation words. The id may sit inside a Markdown
-          # link or an issue URL: "Fixes [ENG-1](...)", "Fixes https://linear.app/x/issue/ENG-1".
-          magic='close|closes|closed|closing|fix|fixes|fixed|fixing|resolve|resolves|resolved|resolving|complete|completes|completed|completing|implement|implements|implemented|implementing|linear[[:space:]]+issue|ref|refs|references|part[[:space:]]+of|contributes[[:space:]]+to|toward|towards|relates[[:space:]]+to|related[[:space:]]+to'
-          linked='(^|[^[:alpha:]])('"${magic}"')[[:space:]:]+\[?(https?://linear\.app/[^/[:space:]]+/issue/)?'"${id}${after}"
-
-          # first_match <ERE> <text>: print the first case-insensitive match
-          # without the edge characters around it, or fail when there is none.
-          first_match() {
-            local m
-            m=$(grep -ioE -- "$1" <<<"$2") || return 1
-            m=${m%%$'\n'*}
-            m=${m#[^[:alnum:]]}
-            m=${m%[^[:alnum:]]}
-            printf '%s' "$m"
-          }
-
-          if found=$(first_match "$bare" "$BRANCH"); then
-            where="branch name"
-          elif found=$(first_match "$bare" "$TITLE"); then
-            where="title"
-          elif found=$(first_match "$linked" "$BODY"); then
-            where="body"
-          else
-            echo "::error title=No Linear issue named::This pull request names no Linear issue where Linear links from, so the issue will not move to Done when it merges."
-            echo ""
-            echo "Name the issue in one of these places:"
-            echo "  Branch name  the id anywhere in it, e.g. yourname/eng-1234-short-description"
-            echo "               (Linear's 'Copy git branch name', Cmd/Ctrl+Shift+., makes one)"
-            echo "  Title        the id anywhere in it, e.g. ENG-1234: Fix the export button"
-            echo "  Body         a magic word and then the id, on one line, e.g. Fixes ENG-1234"
-            echo "               (also Closes, Resolves, Part of, Related to, Refs)"
-            echo ""
-            echo "A bare id in the body is not enough: Linear links from the body only after a magic word."
-            echo "Close and reopen the pull request, or push a commit. Editing the title or body re-runs this check only when the workflow lists edited."
-            echo ""
-            echo "Team keys: ${keys//|/ }"
-            exit 1
-          fi
-          echo "Linear issue named in the ${where}: ${found}"
+        uses: praetorian-inc/public-workflows/.github/actions/linear-id@29394f47a2da9189b6acc26bb3ee2f2b7ac983e0  # v2.23.4
+        with:
+          team-keys: ${{ inputs.team-keys }}
+          exempt-authors: ${{ inputs.exempt-authors }}

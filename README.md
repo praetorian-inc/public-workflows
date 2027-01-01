@@ -735,7 +735,9 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 | `team-keys` | every team key in the Praetorian workspace on 2026-12-21 | Space- or newline-separated keys an id may start with. Letters and digits only. A team created later needs a release or the full list here |
 | `exempt-authors` | `dependabot[bot]` | Space-separated logins whose pull requests need no issue |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
-| `harden-runner-policy` | `audit` | `audit` or `block`. The job makes no network calls |
+| `harden-runner-policy` | `audit` | `audit` or `block`. The check runs offline without checking out the caller. Blocked runners need the exact [pinned Go patch](.github/workflows/linear-id-required.yml) in their tool cache. |
+
+Dependabot updates the `actions/setup-go` SHA. Review Go patch updates separately after the seven-day cooldown and bump `go-version` in the workflow and its [self-test](.github/workflows/test-linear-id-required.yml) together.
 
 **Rules:**
 
