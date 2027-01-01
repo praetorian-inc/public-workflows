@@ -162,7 +162,11 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 
 **Scanner toolchain**
 
-`go-sec.yml` and `titus-scan.yml` use Go 1.27.5 and install the selected releases with `go install`. Both set `GOTOOLCHAIN=local` so a module requiring a newer compiler fails instead of downloading one. Dependabot updates the `actions/setup-go` SHA. Review compiler patches separately after the seven-day cooldown and update both workflows together. Govulncheck fetches vulnerability data independently.
+`go-sec.yml` and `titus-scan.yml` use Go 1.27.5 with `GOTOOLCHAIN=local` to prevent Go from switching compilers. Before running Gosec, `go-sec.yml` checks the target module with `go list -m` so an incompatible Go requirement fails even in observe-only mode.
+
+The `gosec-result`, `govulncheck-result` and `titus-result` outputs report each scan step's outcome. A disabled or skipped scanner reports `skipped`.
+
+[Govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) checks the standard library of the scanner's Go toolchain. Its vulnerability database updates independently. If a fix requires a newer Go patch, upgrading the application's compiler alone won't clear the finding. Review the patch after the seven-day cooldown, update both workflows together, then bump the workflow SHA in callers. Dependabot manages the `actions/setup-go` SHA separately.
 
 ### `go-auto-tag.yml` — Go semver auto-tagging on merge
 

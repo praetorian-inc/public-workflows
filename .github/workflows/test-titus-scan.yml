@@ -24,3 +24,14 @@ jobs:
     with:
       scan-target: _test-fixtures/go-minimal
       upload-sarif: false
+
+  verify:
+    name: Verify Titus ran
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Fail if the Titus scan did not succeed
+        if: needs.scan.outputs.titus-result != 'success'
+        run: exit 1

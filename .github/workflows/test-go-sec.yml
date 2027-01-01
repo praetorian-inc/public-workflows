@@ -53,3 +53,20 @@ jobs:
       working-directory: _test-fixtures/go-minimal
       enable-gosec: false
       upload-sarif: false
+
+  verify:
+    name: Verify Go scanner selection
+    needs: [call-go-sec-defaults, call-go-sec-gosec-only, call-go-sec-govulncheck-only]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Fail if a scanner did not run as configured
+        if: >-
+          needs.call-go-sec-defaults.outputs.gosec-result != 'success' ||
+          needs.call-go-sec-defaults.outputs.govulncheck-result != 'success' ||
+          needs.call-go-sec-gosec-only.outputs.gosec-result != 'success' ||
+          needs.call-go-sec-gosec-only.outputs.govulncheck-result != 'skipped' ||
+          needs.call-go-sec-govulncheck-only.outputs.gosec-result != 'skipped' ||
+          needs.call-go-sec-govulncheck-only.outputs.govulncheck-result != 'success'
+        run: exit 1

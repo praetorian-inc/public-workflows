@@ -45,6 +45,9 @@ name: Titus Secrets Scan (Callable)
 
 on:
   workflow_call:
+    outputs:
+      titus-result:
+        value: ${{ jobs.titus.outputs.scan || 'skipped' }}
     inputs:
       titus-version:
         description: "Pinned Titus version. Never use 'latest'."
@@ -196,6 +199,8 @@ jobs:
   titus:
     name: Titus Secrets Scan
     needs: preflight
+    outputs:
+      scan: ${{ steps.scan.outcome }}
     if: needs.preflight.outputs.should_scan == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -230,6 +235,7 @@ jobs:
         run: go install "github.com/praetorian-inc/titus/cmd/titus@$TITUS_VERSION"
 
       - name: Run Titus scan
+        id: scan
         shell: bash
         env:
           SCAN_TARGET: ${{ inputs.scan-target }}
