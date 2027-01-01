@@ -250,6 +250,7 @@ func appendOutput(path, text string) error {
 func run(args []string, stdout io.Writer) error {
 	var q request
 	flags := flag.NewFlagSet("ci-plan", flag.ContinueOnError)
+	flags.Func("working-directory", "change to the caller's checkout before planning", os.Chdir)
 	flags.StringVar(&q.config, "config", ".github/ci-plan.json", "repository job filters")
 	flags.StringVar(&q.event, "event", "local", "local, pull_request, push, or another event to run all jobs")
 	flags.StringVar(&q.base, "base", "", "base revision for a local comparison or previous tip for a push")

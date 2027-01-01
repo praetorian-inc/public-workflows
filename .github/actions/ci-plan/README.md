@@ -6,14 +6,7 @@ permissions, and required checks. Keep private rules and fixtures in that repo.
 
 ## Try locally
 
-Build with Go 1.27 or newer from this directory, then run the binary at
-the root of the repository you want to check.
-
-```sh
-go build -o /tmp/ci-plan .
-```
-
-Example caller file at `.github/ci-plan.json`:
+Define jobs in the caller's `.github/ci-plan.json`.
 
 ```json
 {
@@ -28,8 +21,11 @@ Example caller file at `.github/ci-plan.json`:
 }
 ```
 
+From the caller's root, use Go 1.27 or newer and point `-C` at the planner directory.
+
 ```sh
-/tmp/ci-plan --base "$(git merge-base origin/main HEAD)" --head HEAD
+GOWORK=off go run -C /path/to/public-workflows/.github/actions/ci-plan -mod=readonly . \
+  --working-directory="$PWD" --base="$(git merge-base origin/main HEAD)"
 ```
 
 Paths are relative to the repository root, even when Git's `diff.relative`
@@ -43,9 +39,10 @@ file and the relevant workflow in each job. The JSON result gives a boolean
 
 ## Preview in CI
 
-Check out the caller with at least two commits of history. The action sets up
-Go from its own `go.mod` with caching disabled. Use a separate job when the
-application requires a different toolchain.
+Check out the caller with at least two commits of history. The action uses
+the exact Go patch pinned in [action.yml](action.yml) with caching and toolchain
+switching disabled. It builds in its own module and reads Git history and policy
+from the caller's checkout. Use a separate job for a different application toolchain.
 Pin the action to a full commit SHA and include its matching release tag
 for callers that run `verify-pins.yml`.
 

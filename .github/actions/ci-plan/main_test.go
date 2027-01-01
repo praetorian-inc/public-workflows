@@ -48,18 +48,16 @@ func TestInvalidRules(t *testing.T) {
 }
 
 func TestCLI(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "ci-plan")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
 	summary := filepath.Join(t.TempDir(), "summary")
 	t.Setenv("GITHUB_STEP_SUMMARY", summary)
-	args := []string{"--config=testdata/jobs.json", "--event=workflow_dispatch"}
-	cmd := exec.Command(bin, append(args, "--compare-job=all", "--expected=run")...)
+	cmd := exec.Command("go", "run", "-mod=readonly", ".", "--working-directory=testdata",
+		"--config=jobs.json", "--event=workflow_dispatch", "--compare-job=all", "--expected=run")
+	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil || !json.Valid(out) || strings.Count(string(out), "\n") != 1 {
 		t.Fatalf("expected one line of JSON, got %q (%v)", out, err)
 	}
+	args := []string{"--config=testdata/jobs.json", "--event=workflow_dispatch"}
 	var stdout strings.Builder
 	if err := run(append(args, "--compare-job=docs", "--expected=skip"), &stdout); err != nil {
 		t.Fatal(err)
@@ -169,7 +167,8 @@ func TestActionSelection(t *testing.T) {
 	}
 	t.Run("ambiguous policy", func(t *testing.T) {
 		output := filepath.Join(t.TempDir(), "output")
-		t.Setenv("GITHUB_STEP_SUMMARY", filepath.Join(t.TempDir(), "summary"))
+		summary := filepath.Join(t.TempDir(), "summary")
+		t.Setenv("GITHUB_STEP_SUMMARY", summary)
 		err := run([]string{"--event=pull_request", "--config=policy.json", "--head", invalid,
 			"--pr-count=1", "--select-job=go", "--github-output", output}, io.Discard)
 		if err == nil || !strings.Contains(err.Error(), "duplicate") {
@@ -177,6 +176,9 @@ func TestActionSelection(t *testing.T) {
 		}
 		if _, err := os.Stat(output); !os.IsNotExist(err) {
 			t.Errorf("expected no outputs on failure, got %v", err)
+		}
+		if data, err := os.ReadFile(summary); err != nil || !strings.Contains(string(data), "Run all enabled checks") {
+			t.Errorf("missing fallback guidance in %q (%v)", data, err)
 		}
 	})
 	absolute := filepath.Join(git("rev-parse", "--show-toplevel"), "policy.json")
