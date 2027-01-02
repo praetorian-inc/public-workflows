@@ -1,0 +1,34 @@
+name: Go release
+description: Resolve a release version or clean up a failed release without deleting its tag.
+inputs:
+  cleanup-version:
+    description: Delete the partial release for this version instead of computing a version.
+    required: false
+outputs:
+  version:
+    description: Version to release.
+    value: ${{ steps.resolve.outputs.version }}
+  previous_version:
+    description: Previous version tag, if any.
+    value: ${{ steps.resolve.outputs.previous_version }}
+  create:
+    description: Whether a new tag should be created.
+    value: ${{ steps.resolve.outputs.create }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache: false
+
+    - id: resolve
+      shell: bash
+      env:
+        GOTOOLCHAIN: local
+        GOWORK: 'off'
+        GOPROXY: https://proxy.golang.org
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        CLEANUP_VERSION: ${{ inputs.cleanup-version }}
+      run: go run -C "$GITHUB_ACTION_PATH" -mod=readonly . -cleanup="$CLEANUP_VERSION"

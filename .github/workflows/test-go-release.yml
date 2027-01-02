@@ -1,11 +1,12 @@
 name: Test go-release.yml (self-test)
 # Self-test harness for go-release.yml and go-auto-tag.yml.
-# Validates YAML syntax, SHA-pinning, version calculation logic, and
+# Self-Audit enforces SHA pins. Check YAML, version calculation, and
 # GoReleaser config. Runs on every PR that touches these workflows.
 
 on:
   pull_request:
     paths:
+      - '.github/actions/go-release/**'
       - '.github/workflows/go-release.yml'
       - '.github/workflows/go-auto-tag.yml'
       - '.github/workflows/test-go-release.yml'
@@ -20,9 +21,6 @@ permissions:
   contents: read
 
 jobs:
-  # ──────────────────────────────────────────────────────────────
-  # Job 1: Validate YAML syntax with yamllint
-  # ──────────────────────────────────────────────────────────────
   yaml-lint:
     name: YAML lint
     runs-on: ubuntu-24.04
@@ -39,62 +37,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install yamllint
-        run: pip install --quiet yamllint
-
       - name: Lint workflows
-        run: |
-          yamllint -d '{extends: default, rules: {line-length: disable, truthy: disable, comments-indentation: disable}}' \
-            .github/workflows/go-release.yml \
-            .github/workflows/go-auto-tag.yml
+        run: >-
+          pipx run --spec yamllint==1.38.0 yamllint
+          -d '{extends: default, rules: {line-length: disable, truthy: disable, comments-indentation: disable}}'
+          .github/workflows/go-release.yml .github/workflows/go-auto-tag.yml
+          .github/actions/go-release/action.yml
 
-  # ──────────────────────────────────────────────────────────────
-  # Job 2: Verify all actions are SHA-pinned with version comments
-  # ──────────────────────────────────────────────────────────────
-  verify-sha-pins:
-    name: Verify SHA pins
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Harden Runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
-        with:
-          egress-policy: audit
-          disable-sudo-and-containers: true
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check SHA pins
-        run: |
-          set -euo pipefail
-          FAIL=0
-          for file in .github/workflows/go-release.yml .github/workflows/go-auto-tag.yml; do
-            echo "Checking $file..."
-            while IFS= read -r line; do
-              trimmed=$(echo "$line" | sed 's/^[[:space:]]*//')
-              # Skip local references (./.github/workflows/...)
-              echo "$trimmed" | grep -q '\./' && continue
-              if ! echo "$trimmed" | grep -qE '@[a-f0-9]{40}\b'; then
-                echo "  FAIL: not SHA-pinned: $trimmed"
-                FAIL=1
-              fi
-              if ! echo "$trimmed" | grep -qE '#.*v[0-9]'; then
-                echo "  WARN: missing version comment: $trimmed"
-              fi
-            done < <(grep -E '^\s+uses:' "$file")
-          done
-          if [ "$FAIL" -eq 1 ]; then
-            echo "::error::Some actions are not SHA-pinned. Pin to full commit SHA."
-            exit 1
-          fi
-          echo "All actions properly SHA-pinned."
-
-  # ──────────────────────────────────────────────────────────────
-  # Job 3: Unit-test the version calculation algorithm
-  # ──────────────────────────────────────────────────────────────
   test-version-calc:
     name: Test version calculation
     runs-on: ubuntu-24.04
@@ -111,12 +60,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run version calculation tests
-        run: bash _test-fixtures/go-release/test-version-calc.sh
+      - name: Resolve the first version in a shallow checkout
+        uses: $/.github/actions/go-release
+        env:
+          TAG_PREFIX: test-
+          SEED_VERSION: 1.2.3
 
-  # ──────────────────────────────────────────────────────────────
-  # Job 4: Validate GoReleaser config against test fixture
-  # ──────────────────────────────────────────────────────────────
+      - name: Test the production version calculation
+        run: go test -C .github/actions/go-release -mod=readonly ./...
+
   test-goreleaser-check:
     name: GoReleaser config check
     runs-on: ubuntu-24.04

@@ -170,7 +170,13 @@ The `gosec-result` and `govulncheck-result` outputs report each scan step's outc
 
 ### `go-auto-tag.yml` — Go semver auto-tagging on merge
 
-Auto-tags Go module repos on merge to main: reads the latest semver tag, determines the bump level from the merged PR's branch name or commit-message convention, then creates and pushes the new tag. Single source of truth for version calculation (replaces ad-hoc Makefile logic previously copy-pasted into caligula/trajan). Tags created with `GITHUB_TOKEN` do **not** trigger other workflows by design — pass the optional GitHub App secrets to push the tag as the App so it *does* trigger tag-based release workflows (and can bypass a Protected-Version-Tags ruleset).
+Both Go workflows use [one Go command](.github/actions/go-release) to select the next tag. Pin callers to the same reviewed `public-workflows` commit to share release behavior. GitHub loads the action from that commit using [`$/` references](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses). Each product keeps its own tag history and build toolchain.
+
+The resolver uses Git’s version order, starting at `v0.1.0` if no release tag exists. A matching commit subject takes precedence over the PR branch. The major marker wins over the minor marker. Otherwise `release/` and `breaking/` select major, `feat/` and `feature/` select minor, and the configured default applies to other branches or unavailable PR metadata. A patch bump advances `v1.2` to `v1.2.1` and `v1.2.3-rc1` to `v1.2.4`.
+
+Tags pushed with `GITHUB_TOKEN` do not start other workflows. Supply the optional GitHub App secrets for protected version tags or downstream tag triggers.
+
+**Block-mode callers of either workflow** need `github.com:443`, `api.github.com:443`, `release-assets.githubusercontent.com:443` and `proxy.golang.org:443` for version resolution and cleanup. Keep the build and signing endpoints your release already uses.
 
 **Minimal caller** (drop this in `.github/workflows/auto-tag.yml` of a consumer repo):
 
@@ -189,9 +195,10 @@ jobs:
 
 | Input | Default | Purpose |
 |---|---|---|
+| `release-mode` | `tag-only` | Standalone callers create a tag. `go-release.yml` passes its release mode. |
 | `default-bump` | `patch` | Bump level when no convention is detected (`patch`/`minor`/`major`) |
-| `major-pattern` | `[major-release]` | Commit-message/branch pattern that triggers a major bump |
-| `minor-pattern` | `[minor-release]` | Commit-message/branch pattern that triggers a minor bump |
+| `major-pattern` | `[major-release]` | Commit subject substring that triggers a major bump |
+| `minor-pattern` | `[minor-release]` | Commit subject substring that triggers a minor bump |
 | `tag-prefix` | `v` | Prefix for version tags (alphanumeric + hyphens) |
 | `seed-version` | `0.1.0` | Initial version when no tags exist yet (without prefix) |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
@@ -229,7 +236,7 @@ jobs:
       attestations: write
 ```
 
-For `auto-tag-from-main`, trigger on `push: branches: [main]` and add `with: { release-mode: auto-tag-from-main }`.
+For `auto-tag-from-main`, trigger on `push: branches: [main]` and add `with: { release-mode: auto-tag-from-main }`. Both modes call [the shared resolver](#go-auto-tagyml--go-semver-auto-tagging-on-merge). If publishing a newly created tag fails, cleanup removes the partial release and retains the tag for a retry.
 
 **Inputs** (all optional):
 

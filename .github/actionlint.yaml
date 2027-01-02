@@ -6,6 +6,10 @@ paths:
   .github/workflows/claude-code.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
+  # actionlint does not yet recognize GitHub's same-commit action references.
+  .github/workflows/*go*.yml:
+    ignore:
+      - 'specifying action "\$/\.github/actions/go-release" in invalid format because ref is missing'
   .github/workflows/codex-code.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'

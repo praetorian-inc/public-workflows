@@ -218,7 +218,7 @@ jobs:
 
       - name: Install zizmor
         env:
-          ZIZMOR_VERSION: "1.25.2"
+          ZIZMOR_VERSION: "1.33.1"
         run: pipx install "zizmor==${ZIZMOR_VERSION}"
 
       - name: Install actionlint
