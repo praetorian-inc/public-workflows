@@ -41,7 +41,7 @@ func verify(workflows fs.FS, repo string, listTags func() ([]byte, error)) error
 	if err != nil {
 		return err
 	}
-	defer fmt.Printf("Checked %d first-party pin(s) against %s tags.\n", len(pins)+len(failures), repo)
+	fmt.Printf("Found %d first-party pin(s) for %s.\n", len(pins)+len(failures), repo)
 	if len(pins) == 0 {
 		return errors.Join(failures...)
 	}
