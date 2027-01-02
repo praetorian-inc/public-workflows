@@ -712,6 +712,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+    env:
+      COMMENTS_ENDPOINT: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
 
     steps:
       - name: Harden Runner
@@ -752,51 +754,20 @@ jobs:
 
       - name: Post empty-scope skip notice
         if: needs.codex-review.result == 'success' && needs.codex-review.outputs.empty_scope == 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        with:
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              body: 'Codex review skipped — every changed file in this PR matches the caller\'s `review_exclude_pathspecs` (generated artifacts verified by this repo\'s own CI). Nothing reviewable remains in scope.',
-            });
-
-      # Hardcoded bodies — no untrusted input.
-      - name: Post failure notice
-        if: needs.codex-review.result == 'failure'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         env:
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        with:
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              body: [
-                '## Codex Review',
-                '',
-                `⚠️ Codex review did not complete — the review job failed. See the [run logs](${process.env.RUN_URL}).`,
-                'Comment `@codex` on a review comment to re-trigger.',
-              ].join('\n'),
-            });
+          GH_TOKEN: ${{ github.token }}
+          BODY: >-
+            Codex review skipped — every changed file in this PR matches the caller's `review_exclude_pathspecs`
+            (generated artifacts verified by this repo's own CI). Nothing reviewable remains in scope.
+        run: gh api --silent "$COMMENTS_ENDPOINT" -f body="$BODY"
 
-      - name: Post timeout notice
-        if: needs.codex-review.result == 'cancelled'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+      - name: Post failure or timeout notice
+        if: needs.codex-review.result == 'failure' || needs.codex-review.result == 'cancelled'
         env:
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        with:
-          script: |
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              body: [
-                '## Codex Review',
-                '',
-                `⚠️ Codex review did not complete — the review job hit its time limit. See the [run logs](${process.env.RUN_URL}).`,
-                'Comment `@codex` on a review comment to re-trigger.',
-              ].join('\n'),
-            });
+          GH_TOKEN: ${{ github.token }}
+          BODY: |-
+            ## Codex Review
+
+            ⚠️ Codex review did not complete — the review job ${{ needs.codex-review.result == 'failure' && 'failed' || 'hit its time limit' }}. See the [run logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+            Comment `@codex` on a review comment to re-trigger.
+        run: gh api --silent "$COMMENTS_ENDPOINT" -f body="$BODY"
