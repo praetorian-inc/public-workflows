@@ -29,7 +29,10 @@ func TestWorkflowPins(t *testing.T) {
       - run: |
           uses: acme/ci.tools/example@SHA
 `
-	files := fstest.MapFS{"ci.yml": {Data: []byte(strings.ReplaceAll(workflow, "SHA", sha))}}
+	files := fstest.MapFS{
+		"ci.yml":            {Data: []byte(strings.ReplaceAll(workflow, "SHA", sha))},
+		"fixtures/jobs.yml": {Data: []byte("jobs: {nightly: [lint, tests]}")},
+	}
 	calls := 0
 	err := verify(files, "acme/ci.tools", func() ([]byte, error) {
 		calls++

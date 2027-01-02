@@ -84,6 +84,10 @@ func readTags(listTags func() ([]byte, error)) (map[string]string, error) {
 }
 
 func readPins(workflows fs.FS, repo string) (pins []pin, missing []error, err error) {
+	entries, err := fs.ReadDir(workflows, ".")
+	if err != nil {
+		return nil, nil, err
+	}
 	add := func(file string, use yaml.Node) {
 		ref, ok := strings.CutPrefix(use.Value, repo+"/")
 		action, sha, _ := strings.Cut(ref, "@")
@@ -102,13 +106,15 @@ func readPins(workflows fs.FS, repo string) (pins []pin, missing []error, err er
 		pins = append(pins, pin{where, sha, fields[0]})
 	}
 
-	err = fs.WalkDir(workflows, ".", func(file string, entry fs.DirEntry, err error) error {
-		if err != nil || !entry.Type().IsRegular() || (path.Ext(file) != ".yml" && path.Ext(file) != ".yaml") {
-			return err
+	for _, entry := range entries {
+		file := entry.Name()
+		ext := path.Ext(file)
+		if !entry.Type().IsRegular() || (ext != ".yml" && ext != ".yaml") {
+			continue
 		}
 		data, err := fs.ReadFile(workflows, file)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		var workflow struct {
 			Jobs map[string]struct {
@@ -117,7 +123,7 @@ func readPins(workflows fs.FS, repo string) (pins []pin, missing []error, err er
 			}
 		}
 		if err := yaml.Unmarshal(data, &workflow); err != nil {
-			return fmt.Errorf("%s: %w", file, err)
+			return nil, nil, fmt.Errorf("%s: %w", file, err)
 		}
 		for _, job := range workflow.Jobs {
 			add(file, job.Uses)
@@ -125,7 +131,6 @@ func readPins(workflows fs.FS, repo string) (pins []pin, missing []error, err er
 				add(file, step.Uses)
 			}
 		}
-		return nil
-	})
-	return pins, missing, err
+	}
+	return pins, missing, nil
 }
