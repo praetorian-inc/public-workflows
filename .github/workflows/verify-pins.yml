@@ -54,6 +54,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out verifier at the reusable workflow commit
+        id: verifier
         if: job.workflow_repository != '' && job.workflow_sha != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -62,6 +63,10 @@ jobs:
           path: verifier
           sparse-checkout: .github/actions/verify-pins
           persist-credentials: false
+
+      - name: Fail if the verifier checkout does not match the workflow commit
+        if: steps.verifier.outcome != 'success' || steps.verifier.outputs.commit != job.workflow_sha
+        run: exit 1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
