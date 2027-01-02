@@ -1221,14 +1221,14 @@ jobs:
 | `owner-repo` | `praetorian-inc/public-workflows` | First-party repo whose tags the pins are verified against |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
 | `harden-runner-policy` | `audit` | `audit` or `block` |
-| `harden-runner-allowed-endpoints` | `""` | Block mode needs `github.com:443`, `api.github.com:443` and `release-assets.githubusercontent.com:443` for Go downloads on a cache miss |
+| `harden-runner-allowed-endpoints` | `""` | Block mode needs `github.com:443` and `api.github.com:443`. Cold runners also need `release-assets.githubusercontent.com:443` for Go and `proxy.golang.org:443` for the pinned YAML library. |
 
 No secrets required — uses the auto-granted `GITHUB_TOKEN`.
 
 To check a caller locally, run this from its root with Go 1.27 and an authenticated GitHub CLI. The verifier reads the caller's workflows and lists the upstream tags once, following pagination.
 
 ```sh
-GOWORK=off go run -C /path/to/public-workflows/.github/actions/verify-pins . -workflows="$PWD/.github/workflows"
+GOWORK=off go run -C /path/to/public-workflows/.github/actions/verify-pins -mod=readonly . -workflows="$PWD/.github/workflows"
 ```
 
 ### `leaderboard-metrics.yml` — Org leaderboard PR metrics (OIDC → SQS)

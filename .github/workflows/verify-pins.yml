@@ -22,7 +22,7 @@ on:
         default: "audit"
 
       harden-runner-allowed-endpoints:
-        description: "Allowed endpoints for block mode, one per line. Include github.com:443, api.github.com:443 and release-assets.githubusercontent.com:443 for Go downloads."
+        description: "Allowed endpoints for block mode, one per line. Include github.com:443, api.github.com:443, release-assets.githubusercontent.com:443 and proxy.golang.org:443."
         required: false
         type: string
         default: ""
@@ -50,6 +50,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: caller
+          sparse-checkout: .github/workflows
           persist-credentials: false
 
       - name: Check out verifier at the reusable workflow commit
@@ -59,6 +60,7 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: verifier
+          sparse-checkout: .github/actions/verify-pins
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
@@ -71,8 +73,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER_REPO: ${{ inputs.owner-repo }}
           GOWORK: 'off'
-          GOPROXY: 'off'
+          GOPROXY: https://proxy.golang.org
           GOTOOLCHAIN: local
         run: >-
-          go run -C verifier/.github/actions/verify-pins .
+          go run -C verifier/.github/actions/verify-pins -mod=readonly .
           -repo="$OWNER_REPO" -workflows="$GITHUB_WORKSPACE/caller/.github/workflows"
