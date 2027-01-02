@@ -264,8 +264,8 @@ jobs:
       harden-runner-policy: ${{ inputs.harden-runner-policy }}
       harden-runner-allowed-endpoints: ${{ inputs.harden-runner-allowed-endpoints }}
     secrets:
-      VERSION_BUMPER_APP_ID: ${{ secrets.VERSION_BUMPER_APP_ID }}
-      VERSION_BUMPER_PRIVATE_KEY: ${{ secrets.VERSION_BUMPER_PRIVATE_KEY }}
+      VERSION_BUMPER_APP_ID: ${{ inputs.release-mode == 'auto-tag-from-main' && secrets.VERSION_BUMPER_APP_ID || '' }}
+      VERSION_BUMPER_PRIVATE_KEY: ${{ inputs.release-mode == 'auto-tag-from-main' && secrets.VERSION_BUMPER_PRIVATE_KEY || '' }}
 
   goreleaser:
     needs: resolve-version
