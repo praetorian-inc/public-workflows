@@ -22,11 +22,6 @@ jobs:
       pull-requests: read
       issues: write
       contents: read
-    # Local ref (same commit, no pin needed): the reusable lives in this same
-    # repo/commit, so there's nothing to pin. verify-pins.yml's regex only
-    # matches `uses:` lines prefixed with the OWNER_REPO/ literal, so a local
-    # `./...` ref is outside that gate's scope by construction — confirmed by
-    # reading verify-pins.yml, not a deviation from house convention.
     uses: ./.github/workflows/leaderboard-metrics-alarm.yml
     with:
       metrics-workflow: leaderboard-metrics-caller.yml
