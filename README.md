@@ -1221,7 +1221,9 @@ jobs:
 | `owner-repo` | `praetorian-inc/public-workflows` | First-party repo whose tags the pins are verified against |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
 | `harden-runner-policy` | `audit` | `audit` or `block` |
-| `harden-runner-allowed-endpoints` | `""` | Block mode needs `github.com:443` and `api.github.com:443`. Cold runners also need `release-assets.githubusercontent.com:443` for Go and `proxy.golang.org:443` for the pinned YAML library. |
+| `harden-runner-allowed-endpoints` | `""` | In block mode, allow `github.com:443`, `api.github.com:443`, `proxy.golang.org:443` and `release-assets.githubusercontent.com:443`, one per line. |
+
+**Before upgrading block-mode callers**, add the last two endpoints to the allowlist. The verifier downloads its pinned YAML library from the Go module proxy. Go setup also needs GitHub release assets when the runner lacks the pinned toolchain.
 
 No secrets required — uses the auto-granted `GITHUB_TOKEN`.
 
