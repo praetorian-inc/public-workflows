@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths:
+      - '.github/actions/setup-go/**'
       - '.github/workflows/go-sec.yml'
       - '.github/workflows/test-go-sec.yml'
       - '_test-fixtures/go-minimal/**'

@@ -100,7 +100,7 @@ jobs:
 
       - name: Exercise the CI planner action
         id: planner
-        uses: ./.github/actions/ci-plan
+        uses: $/.github/actions/ci-plan
         with:
           config: .github/actions/ci-plan/testdata/jobs.json
           select-job: docs

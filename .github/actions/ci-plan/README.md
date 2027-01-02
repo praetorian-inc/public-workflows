@@ -40,7 +40,7 @@ file and the relevant workflow in each job. The JSON result gives a boolean
 ## Preview in CI
 
 Check out the caller with at least two commits of history. The action uses
-the exact Go patch pinned in [action.yml](action.yml) with caching and toolchain
+the exact Go patch pinned in [setup-go](../setup-go/action.yml) with caching and toolchain
 switching disabled. It builds in its own module and reads Git history and policy
 from the caller's checkout. Use a separate job for a different application toolchain.
 Pin the action to a full commit SHA and include its matching release tag

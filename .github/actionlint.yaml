@@ -7,16 +7,13 @@ paths:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
   # actionlint does not yet recognize GitHub's same-commit action references.
-  .github/workflows/*go*.yml:
+  .github/workflows/*.yml:
     ignore:
-      - 'specifying action "\$/\.github/actions/go-release" in invalid format because ref is missing'
+      - 'specifying action "\$/\.github/actions/(ci-plan|go-release|setup-go)" in invalid format because ref is missing'
   .github/workflows/codex-code.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
   .github/workflows/gemini-code.yml:
-    ignore:
-      - 'property "workflow_(repository|sha)" is not defined in object type'
-  .github/workflows/go-ci.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
   .github/workflows/grok-code.yml:

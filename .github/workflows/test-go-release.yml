@@ -6,6 +6,7 @@ name: Test go-release.yml (self-test)
 on:
   pull_request:
     paths:
+      - '.github/actions/setup-go/**'
       - '.github/actions/go-release/**'
       - '.github/workflows/go-release.yml'
       - '.github/workflows/go-auto-tag.yml'
