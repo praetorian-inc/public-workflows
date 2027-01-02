@@ -21,3 +21,6 @@ paths:
   .github/workflows/size-gate.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
+  .github/workflows/verify-pins.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
