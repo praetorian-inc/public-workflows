@@ -2393,6 +2393,11 @@ const fleetClient = (repos) => {
 
 // One historical revision of a genuine caller, for the deleted-caller cases.
 const HIST_CALLER = `jobs:\n  m:\n    uses: ${FLEET_CFG.reusable}v1\n`;
+const METRICS_USE = `uses: ${FLEET_CFG.reusable}${'a'.repeat(40)}`;
+const HIST_DEFINITION =
+  'on:\n  workflow_call:\n' +
+  `#       ${METRICS_USE}\n` +
+  'jobs:\n  metrics:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./collect.sh\n';
 
 test('resolveFleet: one unreadable entry in an explicit --repos list REFUSES the audit', async () => {
   // The live regression, measured before the fix: `--repos
@@ -2587,24 +2592,12 @@ test('resolveFleet: a caller-path file that was a STUB at every revision is neve
 });
 
 test('resolveFleet: the reusable DEFINITION living at the caller path is never admitted', async () => {
-  // ENG-5989, second measured shape (public-workflows itself, 2026-08-09): the
-  // default caller path IS the reusable's own definition, whose commented
-  // drop-in template names its own pinned ref. hasCaller at HEAD already
-  // refuses it (round 22); the history probe admitted the SAME file through the
-  // side door because the path has commits — and an admitted public-workflows
-  // classifies every merged PR never_fired and prints replay commands against
-  // the PROD queue for deliveries that succeeded.
-  const definition =
-    'on:\n  workflow_call:\n' +
-    '# To onboard a repo, drop in a caller:\n' +
-    `#       uses: ${FLEET_CFG.reusable}<sha>\n` +
-    'jobs:\n  metrics:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./collect.sh\n';
   const client = fleetClient({
     'public-workflows': {
       readable: true,
       caller: false,
       history: true,
-      historyContent: definition,
+      historyContent: HIST_DEFINITION,
     },
   });
 
@@ -2684,17 +2677,13 @@ test('resolveFleet: the measured 2026-08-09 org shape admits only the genuine ca
   // pre-2026-07-07 copy of the OLD reusable), plus one genuine caller. The
   // fleet must be exactly the caller — public-workflows staying out is what
   // keeps its delivered PRs off the replay list.
-  const definition =
-    'on:\n  workflow_call:\n' +
-    `#       uses: ${FLEET_CFG.reusable}<sha>\n` +
-    'jobs:\n  metrics:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ./collect.sh\n';
   const byRepo = {
     'leaderboard-alarm-ac3-sandbox': {
       head: 'jobs:\n  alarm:\n    steps:\n      - run: echo "placeholder"\n',
       hist: 'jobs:\n  alarm:\n    steps:\n      - run: echo "placeholder"\n',
     },
-    'public-workflows': { head: definition, hist: definition },
-    '.github': { head: null, hist: definition },
+    'public-workflows': { head: HIST_DEFINITION, hist: HIST_DEFINITION },
+    '.github': { head: null, hist: HIST_DEFINITION },
     guard: { head: HIST_CALLER, hist: null },
   };
   const client = {
@@ -7210,83 +7199,19 @@ test('action contract: CONTROL — every status value the action can emit is one
   assert.deepEqual(seen, ['clean', 'gaps', 'unknown']);
 });
 
-// ── Round 12: mentions vs calls, mutable pagination, and command injection ────
-//
-// All four areas below were reported by an automated reviewer and CONFIRMED by
-// measurement against the live API before a line was changed. Each test is
-// written to fail for the original defect specifically, not for "something in
-// this area changed".
-
-// The two hasCaller fixtures are the REAL files in this repository, not
-// hand-written strings. That is deliberate: the defect was a substring probe
-// matching this repo's own commented caller template, so a synthetic fixture
-// would only prove the fix handles the example I invented. Reading the artifact
-// means the test fails if the artifact ever grows a new way to fool the probe.
-const WF_DIR = join(HERE, '..', '..', 'workflows');
-const readWf = (name) => {
-  try {
-    return readFileSync(join(WF_DIR, name), 'utf8');
-  } catch {
-    throw new Error(
-      `could not read .github/workflows/${name} — these two tests use the REAL files as ` +
-        'fixtures on purpose. If the file moved, repoint WF_DIR; do NOT delete these tests, ' +
-        'or the mention-vs-call distinction goes unexercised.',
-    );
-  }
-};
 const callerCfg = () => parseArgs(['--repo', 'praetorian-inc/public-workflows']);
 const contentClient = (text) => ({
   gh: async () => ({ type: 'file', content: Buffer.from(text, 'utf8').toString('base64') }),
 });
 
-test('hasCaller: a COMMENTED caller template is a MENTION, not a caller', async () => {
-  // The confirmed defect, on the DEFAULT caller path, in org-enumerated fleet
-  // mode. public-workflows is the reusable's own home, so --caller-path resolves
-  // to the reusable itself, which carries a commented drop-in template naming its
-  // own pinned ref. Pre-fix hasCaller matched that substring and admitted this
-  // repo to the fleet, while the runs endpoint for that path reports
-  // total_count=0 (the real deliveries are recorded against
-  // leaderboard-metrics-caller.yml, total_count=15) — so every merged PR would
-  // classify never_fired and the report would print a PROD replay command for
-  // deliveries that had actually succeeded.
-  const cfg = callerCfg();
-  const reusable = readWf('leaderboard-metrics.yml');
-
-  // ANTI-VACUOUS: if the commented template is ever deleted, this test would pass
-  // for the wrong reason — there would be nothing left to mistake for a caller.
-  // Assert the trap is still in the fixture before asserting we avoid it.
-  const commentedRef = reusable
-    .split('\n')
-    .filter((l) => l.trimStart().startsWith('#') && l.includes(cfg.reusable));
-  assert.ok(
-    commentedRef.length > 0,
-    'fixture no longer contains a commented reference to the reusable, so this test ' +
-      'proves nothing — restore one or delete the test deliberately',
-  );
-  assert.ok(
-    commentedRef.some((l) => /uses:/.test(l)),
-    'the commented reference must still be a `uses:` line — that is the exact shape ' +
-      'that fooled the probe, and a bare prose mention is a weaker fixture',
-  );
-
-  assert.equal(await hasCaller(contentClient(reusable), cfg, 'public-workflows'), false);
+test('hasCaller: ignores a commented-out uses line', async () => {
+  const text = `#       ${METRICS_USE}\n`;
+  assert.equal(await hasCaller(contentClient(text), callerCfg(), 'public-workflows'), false);
 });
 
-test('hasCaller: CONTROL — a real caller with a trailing version comment IS a caller', async () => {
-  // The over-rejection direction, which the test above cannot see: a fix that
-  // simply refused any line containing `#` would also refuse every real caller in
-  // the fleet, because the pinned `uses:` line carries a trailing ` # v2.16.3`
-  // version comment. That failure is SILENT and worse than the bug being fixed —
-  // a repo dropped from the fleet is never audited and the fleet still reports
-  // clean. The comment strip has to be anchored, and this is what says so.
-  const cfg = callerCfg();
-  const caller = readWf('leaderboard-metrics-caller.yml');
-  assert.ok(
-    /uses:.*\S\s+#\s*\S/.test(caller),
-    'fixture must still carry a `uses:` line with a TRAILING comment, or the ' +
-      'over-rejection case is not exercised',
-  );
-  assert.equal(await hasCaller(contentClient(caller), cfg, 'public-workflows'), true);
+test('hasCaller: accepts a caller with a trailing version comment', async () => {
+  const text = `jobs:\n  metrics:\n    ${METRICS_USE} # v1.2.3\n`;
+  assert.equal(await hasCaller(contentClient(text), callerCfg(), 'public-workflows'), true);
 });
 
 test('hasCaller: a mention outside a `uses:` line is not a caller', async () => {
@@ -8548,15 +8473,6 @@ test('hasCaller: `uses` must be a KEY at a node position AND the reusable its VA
     { want: false, label: 'a one-line QUOTED scalar', line: `        name: "uses: ${R}"` },
     { want: false, label: 'a DIFFERENT key ending in uses', line: `    reuses: ${R}` },
     { want: false, label: 'a key whose name CONTAINS uses', line: `    always-uses: ${R}` },
-    // A 16th shape, added because the mutation run showed the comment strip had
-    // become unpinned. The node-position anchor rejects a fully COMMENTED
-    // `uses:` line on its own, so the round-12 commented-template test survived
-    // a mutant that disabled stripComment entirely — the test passed for the new
-    // reason instead of the one it was written for. This is the shape where the
-    // strip is still the ONLY thing standing: a real `uses:` key calling
-    // something else, with the reusable named in a TRAILING comment. Unstripped,
-    // `code.includes(cfg.reusable)` is true and the repo joins the fleet with a
-    // caller it does not have.
     {
       want: false,
       label: 'a uses: key calling something ELSE, reusable only in a trailing comment',

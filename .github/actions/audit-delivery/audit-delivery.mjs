@@ -2752,41 +2752,7 @@ export function usesValues(line) {
   return [q ? rest.slice(1).split(q)[0] : rest.trim()];
 }
 
-// The lines of a workflow that are YAML STRUCTURE, with block-scalar content
-// blanked out. Exported because it is the part worth pinning on its own.
-//
-// Stripping comments and requiring `uses:` closed ONE instance of "text that is
-// not a call" — a commented-out template. It is a class, and the other member of
-// it defeats both halves at once: a `uses:` line inside a `run: |` block is
-// uncommented and does contain `uses:`, yet it is shell text, not a call.
-//
-// The strip is still uniquely load-bearing, and for a DIFFERENT shape than the
-// one it was added for. Once USES_KEY anchored on a node position, a fully
-// commented `uses:` line stopped matching on its own — so the original
-// commented-template case no longer needs the strip, and a mutation run caught
-// the strip surviving its own removal. What still needs it is a REAL `uses:`
-// key calling something else with the reusable named only in a trailing
-// comment:
-//
-//   uses: actions/checkout@v4  # replaces <reusable>
-//
-// An unquoted `uses:` value runs to end of line, so unstripped the comment is
-// PART OF THE VALUE and the repo joins the fleet with a caller it does not have.
-// The SHAPES table carries that shape with `want:false`, and a mutation run
-// confirms the strip's removal reds the suite on it — so this is pinned by the
-// table rather than by a score quoted here.
-//
-//   - run: |
-//       echo "uses: praetorian-inc/public-workflows/.../leaderboard-metrics.yml@sha"
-//
-// A lint step, a generator, a docs snippet or a heredoc that echoes a caller
-// template all produce exactly that. The harm is the one already measured for the
-// commented-template case: hasCaller says true, the repo joins the fleet, the
-// reusable itself accrues no runs, every merged PR classifies never_fired, and
-// the report prints a replay command against the PROD queue for deliveries that
-// succeeded. Same fabricated replay list, different textual disguise — so the
-// fix belongs at the same layer as the comment strip, not as a second special
-// case bolted onto the matcher.
+// Ignore block scalars because a script can include a literal `uses:` line.
 //
 // Deliberately a TARGETED rule and not a YAML parser. This action ships with
 // zero dependencies and no install step, so a parser would have to be
@@ -2883,49 +2849,8 @@ export async function hasCaller(client, cfg, repo) {
   const path = cfg.callerPath.split('/').map(encodeURIComponent).join('/');
   const f = await client.gh(`/repos/${cfg.owner}/${repo}/contents/${path}`);
   if (!f || f.__missing || !f.content) return false;
-  // CONTENT probe: the caller must actually call the reusable. A repo can carry
-  // a same-named file that calls something else entirely. Content, not
-  // filename, and not the check name: a workflow has three independent
-  // identities and they routinely disagree, so a filename probe under-counts.
-  //
-  // But a raw substring probe over the whole file counts a MENTION as a call, and
-  // that is not hypothetical — it fires on this repo, on the default path, in
-  // org-enumerated fleet mode. `public-workflows` IS the reusable's home, so the
-  // default --caller-path resolves to the reusable ITSELF, and that file carries a
-  // commented drop-in caller template whose `uses:` line names its own pinned ref:
-  //
-  //   #       uses: praetorian-inc/public-workflows/.github/workflows/leaderboard-metrics.yml@<sha>
-  //
-  // Measured: the substring matched, so hasCaller said true and the repo joined
-  // the fleet — while `/actions/workflows/leaderboard-metrics.yml/runs` reported
-  // total_count=0, because a reusable accrues no runs of its own; the real
-  // deliveries are recorded against this repo's actual caller,
-  // leaderboard-metrics-caller.yml (total_count=15). Every merged PR would then
-  // classify never_fired and the report would print a replay command against the
-  // PROD queue for deliveries that had in fact succeeded. A fabricated replay list
-  // is the worst output this tool can produce, and a commented example was enough
-  // to produce it.
-  //
-  // So: discard block-scalar content, strip comments, and require the reference to
-  // be the VALUE of a `uses:` key — not merely to share a line with one, which is
-  // the distinction usesValues exists for. Reading the value is the half that turns
-  // "mentions" into "calls"; the comment strip is still needed on top of it,
-  // because an unquoted value runs to end of line and would swallow a trailing
-  // `# replaces <reusable>`; and the block-scalar pass is needed because shell text
-  // inside a `run: |` is neither commented nor a call — see yamlStructureLines for
-  // why that is the same defect class and not a second special case.
-  // startsWith, not includes (round 22, codex): a `uses:` value is
-  // `owner/repo/path@ref`, so the official reference begins at the value's
-  // first byte. includes() with an owner-less needle admitted
-  // `attacker/public-workflows/.../leaderboard-metrics.yml@main` — a fork of
-  // the reusable, whose deliveries never reach the prod queue — and even with
-  // the owner-ful needle it would still match the needle embedded in another
-  // repo's PATH segment (`evil/repo/praetorian-inc/public-workflows/...`).
-  // Anchoring at the start closes both: same over-detect class, same harm, as
-  // the commented-template and quoted-key findings above — a false fleet
-  // member ends in a fabricated prod replay list. The anchored compare lives
-  // in matchesReusable since round 24, which folds owner/repo case without
-  // touching the path — see its note above.
+  // A commented example can mention the reusable without calling it.
+  // Counting it would flag successful deliveries for replay.
   return callsReusable(b64(f.content), cfg.reusable);
 }
 

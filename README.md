@@ -1227,9 +1227,11 @@ No secrets required — uses the auto-granted `GITHUB_TOKEN`.
 
 ### `leaderboard-metrics.yml` — Org leaderboard PR metrics (OIDC → SQS)
 
-Collects merged-PR metrics (author, additions/deletions, changed files, capability attribution) and sends them to the Guard leaderboard SQS queue via OIDC federation — no static AWS credentials. Runs on `pull_request_target: [closed]` in the caller and internally gates on `merged == true`; the caller checkout is the **base** ref, and the PR head SHA is fetched as diff *data* only, never executed. Hosted here (public) because GitHub forbids public repos from calling reusable workflows in internal/private repos — this is the only host visibility that serves the org's public, internal, and private repos alike.
+The caller runs when a PR closes. The reusable workflow processes only merged PRs in `praetorian-inc` repositories. It reads the diff without running PR code and sends metrics for mapped authors to the Guard leaderboard SQS queue using OIDC.
 
-**Minimal caller** (drop this in `.github/workflows/leaderboard-metrics.yml`):
+**Public repositories** use `pull_request` because [GitHub blocks `pull_request_target` by default](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target). Install the caller on every branch that receives merges. Existing private and internal callers can keep `pull_request_target`, which reads the workflow from the default branch.
+
+**Public caller** in `.github/workflows/leaderboard-metrics.yml`
 
 ```yaml
 name: Leaderboard Metrics
@@ -1243,16 +1245,15 @@ permissions:
 jobs:
   metrics:
     uses: praetorian-inc/public-workflows/.github/workflows/leaderboard-metrics.yml@c351826e6de27cadeb5b32ce81157355b283518b  # v2.16.3
-    with:
-      capability_map: '[]'
 ```
 
 **⚠ Pin the FULL 40-char commit SHA** — that is the exact form the OIDC `job_workflow_ref` claim carries, and the AWS IAM trust for the metrics role lists the accepted `job_workflow_ref` value per trusted SHA as a native STS condition key. A caller on any unlisted ref fails the trust match and its metrics stop at AssumeRole. Bumping the pin is a coordinated four-step runbook (add new SHA's `job_workflow_ref` to the guard trust → prod deploy → roll caller pins → remove old value); see the header of `leaderboard-metrics.yml` and [ENG-4164](https://linear.app/praetorianlabs/issue/ENG-4164).
 
-**Caller one-time setup:**
+**Caller setup**
 
 - Create a `leaderboard` GitHub environment (no protection rules needed).
-- Nothing else. **Do NOT apply the Actions OIDC sub-claim customization** — the IAM trust matches the default `repo:...` sub (native GitHub condition keys, since 2026-07-10), including GitHub's immutable subject-claim format (`repo:praetorian-inc@8173787/...`, automatic for repos created after 2026-07-15), and the customization is repo-wide and breaks Dependabot (GitHub refuses OIDC token issuance for jobs without an environment, which Dependabot's GitHub-managed job can never have — 14T-154). If a repo still carries one from the pre-2026-07-10 onboarding, revert it: `PUT /repos/{owner}/{repo}/actions/oidc/customization/sub` with `{"use_default": true}`.
+- For manual replay, install `.github/workflows/leaderboard-backfill-caller.yml` on the repository's default branch using the [backfill caller template](.github/workflows/leaderboard-backfill.yml). Pin the backfill workflow to its own IAM-approved commit SHA.
+- **Do NOT apply the Actions OIDC sub-claim customization** — the IAM trust matches the default `repo:...` sub (native GitHub condition keys, since 2026-07-10), including GitHub's immutable subject-claim format (`repo:praetorian-inc@8173787/...`, automatic for repos created after 2026-07-15), and the customization is repo-wide and breaks Dependabot (GitHub refuses OIDC token issuance for jobs without an environment, which Dependabot's GitHub-managed job can never have — 14T-154). If a repo still carries one from the pre-2026-07-10 onboarding, revert it: `PUT /repos/{owner}/{repo}/actions/oidc/customization/sub` with `{"use_default": true}`.
 
 **Inputs** (all optional):
 
@@ -1261,6 +1262,13 @@ jobs:
 | `capability_map` | `[]` | JSON array mapping changed paths → capability names for FP-impact attribution. `{"path": "dir/", "name": "cap"}` (fixed name), `{"path": "dir/", "depth": N}` (name from path depth), `{"path": "dir/", "filename": true}` (name from file stem), `{"path": ".", "name": "repo"}` (whole repo). |
 
 No secrets required — OIDC federation (`vars.LEADERBOARD_METRICS_ROLE_ARN`) + org-level vars (`ENGINEER_EMAIL_MAP`, `LEADERBOARD_METRICS_QUEUE_URL`).
+
+**Recovering missing metrics from fork PRs**
+
+GitHub can require approval or withhold `id-token: write` for fork PRs. Confirm which metrics are missing before replay.
+
+1. Check the backfill caller's `jobs.backfill.with.capability_map`. If omitted, backfill reads the current `.github/workflows/leaderboard-metrics.yml` on the default branch. If the live caller has another filename or the map differs, set the merge-time map explicitly. Use `'[]'` only when the live caller used no map.
+2. Run **Leaderboard Backfill** from the affected repository's default branch. Enter only the missing PR numbers in `pr_numbers`. Run one batch per map and restore the caller's usual settings afterward.
 
 ### `leaderboard-metrics-alarm.yml` — Delivery-failure alarm (scheduled self-check → issue)
 

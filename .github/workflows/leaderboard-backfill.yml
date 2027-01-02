@@ -1,14 +1,7 @@
 # Reusable workflow for leaderboard metrics BACKFILL (replay).
 #
-# The live pipeline (leaderboard-metrics.yml) can only ever emit on a real
-# `pull_request_target: closed` merge event, and it drops metrics permanently
-# when a run fails — see that file's header: "A blocked run fails LOUDLY and
-# that PR's metrics are lost (no retry)". This workflow is the replay path for
-# PRs whose metrics never landed, in two situations:
-#   * a repo onboarded to the leaderboard AFTER PRs had already merged, so no
-#     caller workflow existed at merge time (e.g. caeruleus #1-30);
-#   * a delivery outage — most commonly an untrusted `job_workflow_ref` after a
-#     pin bump, which denies AssumeRole (ENG-5687: 46 PRs lost in July 2026).
+# Replay confirmed gaps in live delivery, including merged PRs that predate
+# onboarding or whose workflow could not start or authenticate to AWS.
 #
 # ⚠ WHY THIS IS A REUSABLE AND NOT A `workflow_dispatch` WORKFLOW
 # A workflow triggered directly in THIS repo would present
@@ -48,7 +41,7 @@
 # (backend/pkg/services/leaderboard/metrics.go, computeCodeCommits and
 # computeCodeActivity) sums every row with NO (repository, prNumber) dedup, so
 # the PR counts twice. This is a pre-existing property of the ingest path — an
-# SQS DLQ redrive or a re-run of the live `pull_request_target: closed` job
+# SQS DLQ redrive or a re-run of the live metrics job
 # does the same thing — that replay makes reachable deliberately. The durable
 # fix is a (repo, PR)-scoped replace on ingest: ENG-5693.
 #
@@ -81,11 +74,9 @@
 # it is not cosmetic either: see `Derive capability map` for what an empty or
 # wrong map costs.
 #
-# `merged_at` is replayed verbatim and the consumer applies no date filter, so
-# historical PRs score into the season they belong to, not the current one. The
-# capability map is read from the caller's DEFAULT branch (see `Checkout caller
-# repo`), which is the branch the live `pull_request_target` path evaluates its
-# workflow file from — NOT the branch this backfill was dispatched from.
+# Replaying the original merged_at keeps the PR in its original season.
+# The default map comes from today's default branch. See the caller example
+# below if the merge branch used a different map.
 #
 # LOG SAFETY: the runner parses any log LINE that begins with `::` as a
 # workflow command. So every `::` line this file emits carrying text the file
@@ -120,61 +111,8 @@
 #       uses: praetorian-inc/public-workflows/.github/workflows/leaderboard-backfill.yml@<SHA> # <tag>
 #       with:
 #         pr_numbers: ${{ inputs.pr_numbers }}
-#         # capability_map is omitted DELIBERATELY: unset means "read the value
-#         # out of this repo's own live leaderboard-metrics.yml", so a replay
-#         # attributes capabilities exactly as live runs do and cannot silently
-#         # drift from them.
-#         #
-#         # That derivation requires the live workflow to be at EXACTLY
-#         # .github/workflows/leaderboard-metrics.yml on the default branch —
-#         # the path is fixed, not searched. Population established WITHOUT
-#         # assuming that name, so the claim is not circular: searching
-#         # praetorian-inc for this reusable's `uses:` REFERENCE finds 36
-#         # callers (measured 2026-08-02), 35 of them at exactly that path.
-#         # The one exception is public-workflows' OWN caller, necessarily
-#         # named leaderboard-metrics-caller.yml because in that repo the
-#         # plain name belongs to the reusable. Currently HARMLESS: it passes
-#         # no capability_map, and the fixed path there resolves to the
-#         # reusable, which holds no job calling the reusable — so the
-#         # derivation answers GENUINELY ABSENT and '[]', which is what its
-#         # live runs attribute anyway. A latent trap, not a present defect:
-#         # what WOULD silently lose attribution is a differently-named
-#         # caller that DOES pass a map — which is why a repo whose live
-#         # workflow has a DIFFERENT FILENAME MUST pass capability_map here
-#         # explicitly; otherwise the replay warns and lands with no
-#         # capability attribution at all.
-#         #
-#         # Pass a value only to override the derivation — '[]' to score a
-#         # replay with no capability attribution at all, or a narrower map to
-#         # replay one subset. An override that disagrees with the live value is
-#         # allowed but WARNS. An override is also the escape hatch when the
-#         # live workflow EXISTS but cannot be read, which otherwise FAILS the
-#         # run rather than falling back to '[]'.
-#         #
-#         # And it is the escape hatch for MERGE-TIME drift: the derivation
-#         # reads the default branch as it stands TODAY, so a caller that
-#         # changed its capability_map after the replayed PRs merged attributes
-#         # them to today's mapping — and since capabilities gate the FP bonus
-#         # (see FIDELITY above), that can move a score. Two measured facts
-#         # bound it. No caller has ever CHANGED capability_map from one real
-#         # value to another, across the WHOLE population of 36 callers
-#         # (measured 2026-08-02): the 91 commits that ever touched the 36
-#         # files named leaderboard-metrics.yml — 35 callers plus the
-#         # reusable's own copy — plus the 6 commits touching
-#         # public-workflows' differently-named caller, every one of which
-#         # leaves it with no `with:` block at all. Seven of those histories
-#         # DO hold two distinct values (augustus, brutus, constantine,
-#         # guard, nerva, titus, umber), so finding two is not a
-#         # counter-example: in every
-#         # one the transition is "no job calling the reusable yet" ->
-#         # "<map>", i.e. the map's INTRODUCTION alongside the caller job,
-#         # never a revision of an existing map. And reading each PR's
-#         # `base.sha` instead would not be more faithful —
-#         # `pull_request_target: closed` evaluates the caller's workflow from
-#         # the base branch TIP AT CLOSE TIME, which can be newer than that
-#         # PR's base.sha. So the mitigation is this input: if a caller's map
-#         # HAS changed since the PRs being replayed merged, pass the
-#         # historical value explicitly.
+#         # Pass capability_map here if the live workflow has a different
+#         # filename or the map at merge time differs from today's default branch.
 #
 # Caller repo prerequisites: the same one-time setup the live path needs — a
 # "leaderboard" GitHub environment, and NOTHING else. Do NOT apply the Actions
@@ -194,17 +132,12 @@ on:
         type: string
       capability_map:
         description: >
-          JSON array of capability path mappings, in the format documented in
-          leaderboard-metrics.yml's header. EMPTY OR UNSET means "derive it
-          from the caller repo's live .github/workflows/leaderboard-metrics.yml
-          on its default branch" — the default, so a replay attributes
-          capabilities exactly as live runs do. That exact path is required; a
-          repo using a different filename must pass a value here. Pass an
-          explicit '[]' to mean "no capability attribution", which is correct
-          only for a repo whose live path passes none either. An explicit value
-          always wins; one that disagrees with the live value warns rather than
-          failing, and it also overrides a live workflow that exists but cannot
-          be read — which, unset, FAILS the run instead of falling back.
+          JSON array of capability path mappings (see leaderboard-metrics.yml).
+          If omitted or empty, read .github/workflows/leaderboard-metrics.yml
+          on the caller's default branch. An unreadable workflow fails the run.
+          Supply the merge-time map if the filename or mapping differs. Use '[]'
+          for no attribution. An explicit map overrides an unreadable workflow
+          and warns if it differs from a readable map.
         required: false
         type: string
         default: ''
@@ -349,22 +282,8 @@ jobs:
             sqs.us-east-2.amazonaws.com:443
           disable-sudo-and-containers: true
 
-      # `ref:` is PINNED to the caller's default branch rather than left to
-      # checkout's default of github.ref. In a workflow_call the github context
-      # is the CALLER's, so github.ref is the branch the backfill was DISPATCHED
-      # from; the derivation below would then read that branch's capability_map,
-      # while the live path (pull_request_target) evaluates the caller workflow
-      # from the default branch. Unpinned, a backfill dispatched from a feature
-      # branch derives a value live runs never used and diverges silently —
-      # breaking this header's FIDELITY claim.
-      #
-      # Verified against actions/checkout at the SHA pinned here: fetch-depth: 0
-      # takes the getRefSpecForAllHistory path, whose refspec is
-      # `+refs/heads/*:refs/remotes/origin/*` plus tags — ALL branches, whichever
-      # ref is checked out. So pinning changes the working tree only, not the
-      # objects available to `Fetch PR head and base commits` below (which fetch
-      # by explicit SHA/refspec) or to collect-metrics' `git log base...head`
-      # (which addresses both ends by SHA).
+      # Read the default branch's map regardless of the dispatch branch.
+      # Full history keeps the commits available for diffs on other branches.
       #
       # PR head code is never executed; head is fetched below as diff DATA only,
       # exactly as the live path does. Credentials persist because the fetch
@@ -425,12 +344,8 @@ jobs:
       # case 1's failure: the input wins outright and the unreadable live value
       # is then only relevant to case 3's comparison, which is skipped.
       #
-      # Reads the file from the checkout above, whose ref is PINNED to the caller
-      # repo's default branch — the same source of truth the live path runs from
-      # — so this step makes NO network call and needs no allowlist entry. The
-      # path read is FIXED at .github/workflows/leaderboard-metrics.yml, not
-      # searched for: a caller whose live workflow has a different filename has
-      # no derivable map (case 2) and must pass capability_map explicitly.
+      # Read the checked-out file locally. A differently named caller must
+      # supply capability_map explicitly (case 2).
       #
       # yq parses it rather than a regex because the value is a YAML scalar
       # callers write single-quoted, and yq specifically because the
