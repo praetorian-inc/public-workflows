@@ -23,6 +23,11 @@ name: Go Auto-Tag (Callable)
 on:
   workflow_call:
     inputs:
+      release-mode:
+        description: "Standalone tag-only, or tag-push and auto-tag-from-main when called by go-release."
+        type: string
+        default: "tag-only"
+
       default-bump:
         description: "Default bump level when no convention is detected (patch, minor, major)."
         required: false
@@ -30,13 +35,13 @@ on:
         default: "patch"
 
       major-pattern:
-        description: "Commit message or branch pattern that triggers a major bump."
+        description: "Commit subject substring that triggers a major bump."
         required: false
         type: string
         default: "[major-release]"
 
       minor-pattern:
-        description: "Commit message or branch pattern that triggers a minor bump."
+        description: "Commit subject substring that triggers a minor bump."
         required: false
         type: string
         default: "[minor-release]"
@@ -66,7 +71,7 @@ on:
         default: "audit"
 
       harden-runner-allowed-endpoints:
-        description: "Newline-separated allowed egress endpoints when policy=block."
+        description: "In block mode, include github.com:443, api.github.com:443, proxy.golang.org:443 and release-assets.githubusercontent.com:443."
         required: false
         type: string
         default: ""
@@ -101,11 +106,12 @@ jobs:
     # Loop guard: skip when this push is the bot's own tag commit, or when
     # the commit message starts with "chore: bump version" (Dependabot-style).
     if: |
-      github.actor != 'github-actions[bot]' &&
-      !startsWith(github.event.head_commit.message, 'chore: bump version')
+      inputs.release-mode == 'tag-push' ||
+      (github.actor != 'github-actions[bot]' &&
+       !startsWith(github.event.head_commit.message, 'chore: bump version'))
 
     concurrency:
-      group: go-auto-tag-${{ github.repository }}
+      group: ${{ inputs.release-mode == 'tag-only' && 'go-auto-tag' || 'go-release-tag' }}-${{ github.repository }}
       cancel-in-progress: false
 
     permissions:
@@ -114,7 +120,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       previous_version: ${{ steps.version.outputs.previous_version }}
-      tag_created: ${{ steps.tag.outputs.tag_created }}
+      tag_created: ${{ steps.push.outcome == 'success' }}
 
     # Mapped from the secret so the optional app-token step can be gated in `if:`
     # (the secrets context is not available in step conditionals).
@@ -135,13 +141,14 @@ jobs:
       # which a Protected-Version-Tags ruleset would otherwise reject.
       - name: Generate app token
         id: app-token
-        if: ${{ env.VB_APP_ID != '' }}
+        if: inputs.release-mode != 'tag-push' && env.VB_APP_ID != ''
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0 # zizmor: ignore[github-app] token scope bounded by praetorian-ci App install
         with:
           app-id: ${{ secrets.VERSION_BUMPER_APP_ID }}
           private-key: ${{ secrets.VERSION_BUMPER_PRIVATE_KEY }}
 
       - name: Checkout
+        if: inputs.release-mode != 'tag-push'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
@@ -150,107 +157,28 @@ jobs:
           # zizmor: ignore[artipacked]  # credential persistence required: this job pushes the tag
           token: ${{ steps.app-token.outputs.token || github.token }}
 
-      - name: Fetch all tags
-        run: git fetch --tags --force
-
-      - name: Calculate version
+      - name: Resolve version
         id: version
+        uses: $/.github/actions/go-release
         env:
+          RELEASE_MODE: ${{ inputs.release-mode }}
           DEFAULT_BUMP: ${{ inputs.default-bump }}
           MAJOR_PATTERN: ${{ inputs.major-pattern }}
           MINOR_PATTERN: ${{ inputs.minor-pattern }}
           TAG_PREFIX: ${{ inputs.tag-prefix }}
           SEED_VERSION: ${{ inputs.seed-version }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          GH_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
 
-          # NOTE: --sort MUST come before `--`. Anything after `--` is treated as a
-          # pattern (end-of-options), so `git tag -l -- "v*" --sort=-v:refname` silently
-          # ignored the sort, fell back to lexicographic order, and picked v1.0.0 as
-          # "latest" — bumping to v1.0.1 (which exists) and skipping every run. The job
-          # reported success while never tagging. See the loop guard / "already exists".
-          LATEST_TAG=$(git tag -l --sort=-v:refname -- "${TAG_PREFIX}*" \
-            | { grep -E "^${TAG_PREFIX}[0-9]+\.[0-9]+(\.[0-9]+(-[a-zA-Z0-9._+-]+)?)?$" || true; } | head -n1)
-
-          if [ -z "$LATEST_TAG" ]; then
-            echo "No existing tags found. Seeding with ${TAG_PREFIX}${SEED_VERSION}"
-            echo "version=${TAG_PREFIX}${SEED_VERSION}" >> "$GITHUB_OUTPUT"
-            echo "previous_version=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "previous_version=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
-
-          # Patch component is optional — v1.2 is treated as v1.2.0 (intentional)
-          VERSION=${LATEST_TAG#"$TAG_PREFIX"}
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+(-[a-zA-Z0-9._+-]+)?)?$ ]]; then
-            echo "::error::Tag $LATEST_TAG is not valid semver. Expected ${TAG_PREFIX}MAJOR.MINOR.PATCH"
-            exit 1
-          fi
-          MAJOR=$(echo "$VERSION" | cut -d. -f1)
-          MINOR=$(echo "$VERSION" | cut -d. -f2)
-          PATCH=$(echo "$VERSION" | cut -d. -f3 | cut -d- -f1)
-          MAJOR=${MAJOR:-0}; MINOR=${MINOR:-0}; PATCH=${PATCH:-0}
-
-          if ! [[ "$MAJOR" =~ ^[0-9]+$ && "$MINOR" =~ ^[0-9]+$ && "$PATCH" =~ ^[0-9]+$ ]]; then
-            echo "::error::Parsed non-numeric version components from $LATEST_TAG: $MAJOR.$MINOR.$PATCH"
-            exit 1
-          fi
-
-          # %s (subject only) is intentional — %B would false-match patterns in squash-merge bodies
-          COMMIT_MSG=$(git log -1 --format=%s)
-          BRANCH=""
-          if PR_JSON=$(gh api "repos/${GH_REPO}/commits/${GH_SHA}/pulls" \
-            --jq '.[0].head.ref // empty' 2>/dev/null); then
-            BRANCH="$PR_JSON"
-          fi
-
-          BUMP="$DEFAULT_BUMP"
-          if printf "%s\n" "$COMMIT_MSG" | grep -qF "$MAJOR_PATTERN"; then
-            BUMP="major"
-          elif printf "%s\n" "$COMMIT_MSG" | grep -qF "$MINOR_PATTERN"; then
-            BUMP="minor"
-          elif [[ "$BRANCH" == release/* || "$BRANCH" == breaking/* ]]; then
-            BUMP="major"
-          elif [[ "$BRANCH" == feat/* || "$BRANCH" == feature/* ]]; then
-            BUMP="minor"
-          fi
-
-          case "$BUMP" in
-            major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-            minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-            patch) PATCH=$((PATCH + 1)) ;;
-            *) echo "::error::Invalid bump level: $BUMP (expected major, minor, or patch)"; exit 1 ;;
-          esac
-
-          NEW_VERSION="${TAG_PREFIX}${MAJOR}.${MINOR}.${PATCH}"
-          echo "Bump: $BUMP | $LATEST_TAG -> $NEW_VERSION (branch: ${BRANCH:-n/a}, msg: $COMMIT_MSG)"
-          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
-
-      - name: Create and push tag
-        id: tag
+      - name: Create annotated tag
+        if: steps.version.outputs.create == 'true'
         env:
-          NEW_TAG: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          VERSION: ${{ steps.version.outputs.version }}
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: git tag -a -m "Release $VERSION" -- "$VERSION"
 
-          # Safety: don't create a tag that already exists
-          if git rev-parse --verify "refs/tags/$NEW_TAG" >/dev/null 2>&1; then
-            echo "::warning::Tag $NEW_TAG already exists. Skipping."
-            echo "tag_created=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # No `--` here: `git tag -a` parses -m as an option, and a `--` before the
-          # tag name pushes -m past end-of-options ("fatal: too many arguments").
-          # Push an explicit refs/tags/ refspec so the tag name can never be read as
-          # an option. NEW_TAG is computed as vN.N.N, so it never starts with '-'.
-          git tag -a "$NEW_TAG" -m "Release $NEW_TAG"
-          git push origin "refs/tags/$NEW_TAG"
-          echo "tag_created=true" >> "$GITHUB_OUTPUT"
-          echo "Created and pushed tag: $NEW_TAG"
+      - name: Push tag
+        id: push
+        if: steps.version.outputs.create == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: git push origin "refs/tags/$VERSION"

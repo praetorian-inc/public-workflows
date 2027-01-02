@@ -214,7 +214,8 @@ on:
         description: >
           Newline-separated allowed egress endpoints when policy=block.
           Recommended: github.com:443 api.github.com:443
-          objects.githubusercontent.com:443 proxy.golang.org:443
+          objects.githubusercontent.com:443 release-assets.githubusercontent.com:443
+          proxy.golang.org:443
           sum.golang.org:443 storage.googleapis.com:443
           fulcio.sigstore.dev:443 rekor.sigstore.dev:443
           tuf-repo-cdn.sigstore.dev:443 ghcr.io:443
@@ -228,7 +229,7 @@ on:
         value: ${{ jobs.resolve-version.outputs.version }}
       tag-created:
         description: "Whether a new tag was created (only true in auto-tag mode)."
-        value: ${{ jobs.resolve-version.outputs.tag_created }}
+        value: ${{ jobs.resolve-version.outputs.tag-created }}
 
     secrets:
       VERSION_BUMPER_APP_ID:
@@ -248,186 +249,27 @@ permissions:
   contents: read
 
 jobs:
-  # ────────────────────────────────────────────────────────────
-  # Job 1: Resolve the version to release.
-  #
-  # In tag-push mode: extract the tag from GITHUB_REF.
-  # In auto-tag-from-main mode: calculate next semver, create and push tag.
-  # ────────────────────────────────────────────────────────────
   resolve-version:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-
-    if: |
-      inputs.release-mode == 'tag-push' ||
-      (github.actor != 'github-actions[bot]' &&
-       !startsWith(github.event.head_commit.message, 'chore: bump version'))
-
-    concurrency:
-      group: go-release-tag-${{ github.repository }}
-      cancel-in-progress: false
-
+    uses: ./.github/workflows/go-auto-tag.yml
     permissions:
       contents: write
+    with:
+      release-mode: ${{ inputs.release-mode }}
+      default-bump: ${{ inputs.default-bump }}
+      major-pattern: ${{ inputs.major-pattern }}
+      minor-pattern: ${{ inputs.minor-pattern }}
+      tag-prefix: ${{ inputs.tag-prefix }}
+      seed-version: ${{ inputs.seed-version }}
+      enable-harden-runner: ${{ inputs.enable-harden-runner }}
+      harden-runner-policy: ${{ inputs.harden-runner-policy }}
+      harden-runner-allowed-endpoints: ${{ inputs.harden-runner-allowed-endpoints }}
+    secrets:
+      VERSION_BUMPER_APP_ID: ${{ inputs.release-mode == 'auto-tag-from-main' && secrets.VERSION_BUMPER_APP_ID || '' }}
+      VERSION_BUMPER_PRIVATE_KEY: ${{ inputs.release-mode == 'auto-tag-from-main' && secrets.VERSION_BUMPER_PRIVATE_KEY || '' }}
 
-    outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      tag_created: ${{ steps.resolve.outputs.tag_created }}
-      should_release: ${{ steps.resolve.outputs.should_release }}
-
-    # Mapped from the secret so the optional app-token step can be gated in `if:`
-    # (the secrets context is not available in step conditionals).
-    env:
-      VB_APP_ID: ${{ secrets.VERSION_BUMPER_APP_ID }}
-
-    steps:
-      - name: Harden Runner
-        if: ${{ inputs.enable-harden-runner }}
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
-        with:
-          egress-policy: ${{ inputs.harden-runner-policy }}
-          allowed-endpoints: ${{ inputs.harden-runner-allowed-endpoints }}
-          disable-sudo-and-containers: true
-
-      # Optional: only in auto-tag-from-main mode when a caller passes the App
-      # secrets. Lets the tag be pushed as the App (a creation bypass actor)
-      # instead of GITHUB_TOKEN, which a Protected-Version-Tags ruleset rejects.
-      - name: Generate app token
-        id: app-token
-        if: ${{ inputs.release-mode == 'auto-tag-from-main' && env.VB_APP_ID != '' }}
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0 # zizmor: ignore[github-app] token scope bounded by praetorian-ci App install
-        with:
-          app-id: ${{ secrets.VERSION_BUMPER_APP_ID }}
-          private-key: ${{ secrets.VERSION_BUMPER_PRIVATE_KEY }}
-
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-          # App token (when configured) persists as the push credential so the
-          # tag push is authorized as the bypass-actor App. Falls back to GITHUB_TOKEN.
-          # zizmor: ignore[artipacked]  # credential persistence is required: this job pushes the tag
-          token: ${{ steps.app-token.outputs.token || github.token }}
-
-      - name: Fetch all tags
-        run: git fetch --tags --force
-
-      - name: Resolve version
-        id: resolve
-        env:
-          RELEASE_MODE: ${{ inputs.release-mode }}
-          DEFAULT_BUMP: ${{ inputs.default-bump }}
-          MAJOR_PATTERN: ${{ inputs.major-pattern }}
-          MINOR_PATTERN: ${{ inputs.minor-pattern }}
-          TAG_PREFIX: ${{ inputs.tag-prefix }}
-          SEED_VERSION: ${{ inputs.seed-version }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          GH_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-
-          if [ "$RELEASE_MODE" = "tag-push" ]; then
-            # Tag already exists — extract from ref
-            if [[ "$GITHUB_REF" != refs/tags/* ]]; then
-              echo "::error::tag-push mode requires a tag ref, got: $GITHUB_REF"
-              exit 1
-            fi
-            VERSION="${GITHUB_REF#refs/tags/}"
-            echo "Tag-push mode: releasing $VERSION"
-            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-            echo "tag_created=false" >> "$GITHUB_OUTPUT"
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # ── auto-tag-from-main mode ──
-          # --sort MUST precede `--`; after `--` it's parsed as a pattern, so the sort
-          # is dropped and head -n1 returns the lexicographically-first tag (v1.0.0)
-          # instead of the highest semver. Same bug fixed in go-auto-tag.yml.
-          LATEST_TAG=$(git tag -l --sort=-v:refname -- "${TAG_PREFIX}*" \
-            | { grep -E "^${TAG_PREFIX}[0-9]+\.[0-9]+(\.[0-9]+(-[a-zA-Z0-9._+-]+)?)?$" || true; } | head -n1)
-
-          if [ -z "$LATEST_TAG" ]; then
-            NEW_VERSION="${TAG_PREFIX}${SEED_VERSION}"
-            echo "No existing tags. Seeding with $NEW_VERSION"
-          else
-            # Patch component is optional — v1.2 is treated as v1.2.0 (intentional)
-            VERSION=${LATEST_TAG#"$TAG_PREFIX"}
-            if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+(-[a-zA-Z0-9._+-]+)?)?$ ]]; then
-              echo "::error::Tag $LATEST_TAG is not valid semver. Expected ${TAG_PREFIX}MAJOR.MINOR.PATCH"
-              exit 1
-            fi
-            MAJOR=$(echo "$VERSION" | cut -d. -f1)
-            MINOR=$(echo "$VERSION" | cut -d. -f2)
-            PATCH=$(echo "$VERSION" | cut -d. -f3 | cut -d- -f1)
-            MAJOR=${MAJOR:-0}; MINOR=${MINOR:-0}; PATCH=${PATCH:-0}
-
-            if ! [[ "$MAJOR" =~ ^[0-9]+$ && "$MINOR" =~ ^[0-9]+$ && "$PATCH" =~ ^[0-9]+$ ]]; then
-              echo "::error::Parsed non-numeric version components from $LATEST_TAG: $MAJOR.$MINOR.$PATCH"
-              exit 1
-            fi
-
-            # %s (subject only) is intentional — %B would false-match patterns in squash-merge bodies
-            COMMIT_MSG=$(git log -1 --format=%s)
-            BRANCH=""
-            if PR_JSON=$(gh api "repos/${GH_REPO}/commits/${GH_SHA}/pulls" \
-              --jq '.[0].head.ref // empty' 2>/dev/null); then
-              BRANCH="$PR_JSON"
-            fi
-
-            BUMP="$DEFAULT_BUMP"
-            if printf "%s\n" "$COMMIT_MSG" | grep -qF "$MAJOR_PATTERN"; then
-              BUMP="major"
-            elif printf "%s\n" "$COMMIT_MSG" | grep -qF "$MINOR_PATTERN"; then
-              BUMP="minor"
-            elif [[ "$BRANCH" == release/* || "$BRANCH" == breaking/* ]]; then
-              BUMP="major"
-            elif [[ "$BRANCH" == feat/* || "$BRANCH" == feature/* ]]; then
-              BUMP="minor"
-            fi
-
-            case "$BUMP" in
-              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-              patch) PATCH=$((PATCH + 1)) ;;
-              *) echo "::error::Invalid bump level: $BUMP (expected major, minor, or patch)"; exit 1 ;;
-            esac
-
-            NEW_VERSION="${TAG_PREFIX}${MAJOR}.${MINOR}.${PATCH}"
-            echo "Auto-tag: $BUMP bump | $LATEST_TAG -> $NEW_VERSION"
-          fi
-
-          # Safety: skip if tag already exists
-          if git rev-parse --verify "refs/tags/$NEW_VERSION" >/dev/null 2>&1; then
-            echo "::warning::Tag $NEW_VERSION already exists. Skipping release."
-            echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
-            echo "tag_created=false" >> "$GITHUB_OUTPUT"
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # No `--`: `git tag -a` parses -m as an option and a leading `--` pushes it
-          # past end-of-options ("fatal: too many arguments"). Push an explicit
-          # refs/tags/ refspec; NEW_VERSION is vN.N.N so it never starts with '-'.
-          git tag -a "$NEW_VERSION" -m "Release $NEW_VERSION"
-          git push origin "refs/tags/$NEW_VERSION"
-
-          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag_created=true" >> "$GITHUB_OUTPUT"
-          echo "should_release=true" >> "$GITHUB_OUTPUT"
-
-  # ────────────────────────────────────────────────────────────
-  # Job 2: GoReleaser build + release.
-  #
-  # Runs against the resolved version tag. Produces binaries, checksums,
-  # and optionally SBOMs and container images (configured in .goreleaser.yaml).
-  # ────────────────────────────────────────────────────────────
   goreleaser:
     needs: resolve-version
-    if: needs.resolve-version.outputs.should_release == 'true'
+    if: inputs.release-mode == 'tag-push' || needs.resolve-version.outputs.tag-created == 'true'
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
 
@@ -516,28 +358,13 @@ jobs:
             ${{ inputs.working-directory }}/dist/*.zip
             ${{ inputs.working-directory }}/dist/checksums.txt
 
-  # ────────────────────────────────────────────────────────────
-  # Job 3: Cleanup on failure or cancellation.
-  #
-  # If the release pipeline fails OR is cancelled after creating a tag
-  # (auto-tag mode only), delete the partial GitHub release so no
-  # half-published artifact set stays consumable. The tag is intentionally
-  # LEFT IN PLACE: version tags are immutable — the org Protected-Version-Tags
-  # ruleset blocks deletion (and a deletion-bypass grant would enable tag
-  # repointing, since the ruleset doesn't block creation). Recovery paths:
-  # "Re-run failed jobs" on this run releases the same version (goreleaser
-  # checks out refs/tags/$VERSION), or the next merge to main auto-bumps
-  # past the orphan. cancelled() matters because failure() is false on a
-  # cancelled run: without it, cancelling after resolve-version has pushed
-  # the tag — e.g. while goreleaser waits for environment approval — would
-  # skip cleanup entirely; tag-push mode is never touched (tag_created is
-  # only 'true' in auto-tag mode).
-  # ────────────────────────────────────────────────────────────
+  # A cancelled deployment may already have a published tag. Keep the tag
+  # immutable so a retry can release it. Leave pre-existing tags alone.
   cleanup-on-failure:
     needs: [resolve-version, goreleaser]
     if: >
       (failure() || cancelled()) &&
-      needs.resolve-version.outputs.tag_created == 'true'
+      needs.resolve-version.outputs.tag-created == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 
@@ -553,49 +380,7 @@ jobs:
           allowed-endpoints: ${{ inputs.harden-runner-allowed-endpoints }}
           disable-sudo-and-containers: true
 
-      # No checkout: only gh API calls remain; GH_REPO points gh at the repo.
-      - name: Delete partial release, report orphan tag
-        env:
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          # Emit the orphan-tag report FIRST: it is about the tag, which is true
-          # regardless of the release-deletion outcome, so it must appear even
-          # when the gh API check below hard-fails.
-          echo "::warning title=Orphan version tag $VERSION::The release failed after tag $VERSION was pushed. The tag is left in place by design: version tags are immutable (the org ruleset blocks deletion). To ship $VERSION, use 'Re-run failed jobs' on this run; otherwise the next merge to main auto-bumps past it."
-
-          {
-            echo "## Orphan version tag: \`$VERSION\`"
-            echo ""
-            echo "The release pipeline failed (or was cancelled) after tag \`$VERSION\` was pushed."
-            echo "Any partial GitHub release for it has been deleted; the tag itself is left in"
-            echo "place by design — version tags are immutable (the org ruleset blocks deletion)."
-            echo ""
-            echo "Recovery options:"
-            echo ""
-            echo "1. **Ship \`$VERSION\`** — use *Re-run failed jobs* on this run; goreleaser"
-            echo "   checks out \`refs/tags/$VERSION\` and releases that same version."
-            echo "2. **Abandon it** — do nothing; the next merge to main auto-bumps past"
-            echo "   \`$VERSION\`."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # Delete the partial release only if one exists. Distinguish a
-          # genuinely absent release (clean no-op) from any other gh failure
-          # (auth, rate limit, network), which must fail the step loudly —
-          # otherwise a partial release could silently stay published.
-          set +e
-          VIEW_ERR=$(gh release view -- "$VERSION" 2>&1 >/dev/null)
-          VIEW_RC=$?
-          set -e
-          if [ "$VIEW_RC" -eq 0 ]; then
-            echo "Deleting partial release $VERSION"
-            gh release delete --yes -- "$VERSION"
-          elif printf '%s' "$VIEW_ERR" | grep -qi 'release not found'; then
-            echo "No release found for $VERSION - nothing to delete."
-          else
-            echo "::error title=Release cleanup failed::Could not determine whether a release exists for $VERSION: $VIEW_ERR"
-            exit 1
-          fi
+      - name: Remove a partial release and report the retained tag
+        uses: $/.github/actions/go-release
+        with:
+          cleanup-version: ${{ needs.resolve-version.outputs.version }}

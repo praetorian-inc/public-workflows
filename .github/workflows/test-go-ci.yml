@@ -7,6 +7,7 @@ name: Test go-ci.yml (self-test)
 on:
   pull_request:
     paths:
+      - '.github/actions/setup-go/**'
       - '.github/actions/ci-plan/**'
       - '.github/ci-plan.json'
       - '.github/workflows/go-ci.yml'

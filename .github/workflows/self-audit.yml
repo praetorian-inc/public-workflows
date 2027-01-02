@@ -100,7 +100,7 @@ jobs:
 
       - name: Exercise the CI planner action
         id: planner
-        uses: ./.github/actions/ci-plan
+        uses: $/.github/actions/ci-plan
         with:
           config: .github/actions/ci-plan/testdata/jobs.json
           select-job: docs
@@ -218,7 +218,7 @@ jobs:
 
       - name: Install zizmor
         env:
-          ZIZMOR_VERSION: "1.25.2"
+          ZIZMOR_VERSION: "1.33.1"
         run: pipx install "zizmor==${ZIZMOR_VERSION}"
 
       - name: Install actionlint

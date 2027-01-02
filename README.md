@@ -17,6 +17,12 @@ This setting bypasses the org-level "Selected actions" allowlist for same-org re
 The [CI planner](.github/actions/ci-plan/) selects jobs using repository-owned
 path rules. The same Go CLI runs locally.
 
+[Setup Go](.github/actions/setup-go/action.yml) pins the Go patch for shared
+automation. Review a new patch after the seven-day cooldown, update that pin
+once, then move callers to the same reviewed workflow SHA. Dependabot updates
+the `actions/setup-go` SHA separately. Application builds and tests keep
+using the Go version specified by the caller.
+
 ## Available workflows
 
 ### `go-ci.yml` — Go CI (lint + test + build)
@@ -77,7 +83,6 @@ from the PR merge commit and summarizes the decision without publishing
 matched paths. The `ci-plan-reason` workflow output reports that reason and
 is empty if planning failed or was skipped. Duplicate JSON keys and unknown
 fields invalidate the policy.
-The planner sets up its own Go version. Application jobs keep using the caller's Go version.
 
 **All inputs** (all optional with sensible defaults):
 
@@ -162,15 +167,21 @@ No `secrets: inherit` needed — this reusable only uses the auto-granted `GITHU
 
 #### Scanner toolchain
 
-`go-sec.yml` and `titus-scan.yml` use Go 1.27.5 with `GOTOOLCHAIN=local` to prevent Go from switching compilers. Before running Gosec, `go-sec.yml` checks the target module with `go list -m` so an incompatible Go requirement fails even in observe-only mode.
+`go-sec.yml` and `titus-scan.yml` use the [shared Go patch](.github/actions/setup-go/action.yml) with `GOTOOLCHAIN=local` to prevent Go from switching compilers. Before running Gosec, `go-sec.yml` checks the target module with `go list -m` so an incompatible Go requirement fails even in observe-only mode.
 
 The `gosec-result` and `govulncheck-result` outputs report each scan step's outcome. A disabled or skipped scanner reports `skipped`.
 
-[Govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) checks the standard library of the scanner's Go toolchain. Its vulnerability database updates independently. If a fix requires a newer Go patch, upgrading the application's compiler alone won't clear the finding. Review the patch after the seven-day cooldown, update both workflows together, then bump the workflow SHA in callers. Dependabot manages the `actions/setup-go` SHA separately.
+[Govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) checks the standard library of the scanner's Go toolchain. Its vulnerability database updates independently. If a fix requires a newer Go patch, upgrading the application's compiler alone won't clear the finding.
 
 ### `go-auto-tag.yml` — Go semver auto-tagging on merge
 
-Auto-tags Go module repos on merge to main: reads the latest semver tag, determines the bump level from the merged PR's branch name or commit-message convention, then creates and pushes the new tag. Single source of truth for version calculation (replaces ad-hoc Makefile logic previously copy-pasted into caligula/trajan). Tags created with `GITHUB_TOKEN` do **not** trigger other workflows by design — pass the optional GitHub App secrets to push the tag as the App so it *does* trigger tag-based release workflows (and can bypass a Protected-Version-Tags ruleset).
+Both Go workflows use [one Go command](.github/actions/go-release) to select the next tag. Pin callers to the same reviewed `public-workflows` commit to share release behavior. GitHub loads the action from that commit using [`$/` references](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses). Each product keeps its own tag history and build toolchain.
+
+The resolver uses Git’s version order, starting at `v0.1.0` if no release tag exists. A matching commit subject takes precedence over the PR branch. The major marker wins over the minor marker. Otherwise `release/` and `breaking/` select major, `feat/` and `feature/` select minor, and the configured default applies to other branches or unavailable PR metadata. A patch bump advances `v1.2` to `v1.2.1` and `v1.2.3-rc1` to `v1.2.4`.
+
+Tags pushed with `GITHUB_TOKEN` do not start other workflows. Supply the optional GitHub App secrets for protected version tags or downstream tag triggers.
+
+**Block-mode callers of either workflow** need `github.com:443`, `api.github.com:443`, `release-assets.githubusercontent.com:443` and `proxy.golang.org:443` for version resolution and cleanup. Keep the build and signing endpoints your release already uses.
 
 **Minimal caller** (drop this in `.github/workflows/auto-tag.yml` of a consumer repo):
 
@@ -189,9 +200,10 @@ jobs:
 
 | Input | Default | Purpose |
 |---|---|---|
+| `release-mode` | `tag-only` | Standalone callers create a tag. `go-release.yml` passes its release mode. |
 | `default-bump` | `patch` | Bump level when no convention is detected (`patch`/`minor`/`major`) |
-| `major-pattern` | `[major-release]` | Commit-message/branch pattern that triggers a major bump |
-| `minor-pattern` | `[minor-release]` | Commit-message/branch pattern that triggers a minor bump |
+| `major-pattern` | `[major-release]` | Commit subject substring that triggers a major bump |
+| `minor-pattern` | `[minor-release]` | Commit subject substring that triggers a minor bump |
 | `tag-prefix` | `v` | Prefix for version tags (alphanumeric + hyphens) |
 | `seed-version` | `0.1.0` | Initial version when no tags exist yet (without prefix) |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
@@ -229,7 +241,7 @@ jobs:
       attestations: write
 ```
 
-For `auto-tag-from-main`, trigger on `push: branches: [main]` and add `with: { release-mode: auto-tag-from-main }`.
+For `auto-tag-from-main`, trigger on `push: branches: [main]` and add `with: { release-mode: auto-tag-from-main }`. Both modes call [the shared resolver](#go-auto-tagyml--go-semver-auto-tagging-on-merge). If publishing a newly created tag fails, cleanup removes the partial release and retains the tag for a retry.
 
 **Inputs** (all optional):
 
@@ -704,7 +716,7 @@ It writes every in-scope file over 500 lines. Pass the same globs that the calle
 
 **Upgrading to a JavaScript-measuring release (v2.22.0 or later).** `.js`, `.mjs`, `.cjs` and `.jsx` source is measured. Exclude genuinely bundled or vendored JavaScript with `exclude-paths` before moving the pin. Existing baselines do not need new JavaScript entries to avoid length failures: the affected source files warn without blocking, and an optional inventory may be updated without a ratchet failure.
 
-**Notes:** no `branches:` filter on `pull_request`, because `on.pull_request.branches` matches the BASE and would skip stacked PRs. No `paths:` filter either. The gate checks out the caller into `repo/` with full history, so the merge-base resolves. It checks out its own sources at `job.workflow_sha` into `_pw/`, and fails if that SHA is empty or the checkout landed on a different commit. Parsing never runs caller code (go/parser, the TypeScript parser for TypeScript and JavaScript, and Python `ast`), so the gate is safe on fork PRs. The parsers run on pinned toolchains: Node 22, the Go version in `extract-go/go.mod`, and the `python-version` input (default 3.13). The job fails if `python3` on PATH is not the interpreter `actions/setup-python` installed. Callers must use `pull_request`, not `pull_request_target`, because the latter checks out the base branch. On `pull_request` the checkout is GitHub's merge ref, a merge of the PR head into the base branch's tip at the time the ref was built. The gate compares with that merge commit's first parent, not `pull_request.base.sha`, which GitHub does not refresh when the base branch moves, so commits that reached the base branch after the PR opened are never attributed to the PR. It reads the event from the runner's `GITHUB_EVENT_NAME` and logs a notice when the first parent differs from `base.sha`. If HEAD is not a merge commit, it falls back to the merge-base with `base.sha`. On `workflow_dispatch` there is no event base, so the gate compares HEAD with its merge-base with the first usable candidate: `origin/HEAD`, then `origin/<SIZE_GATE_DEFAULT_BRANCH>`, which the workflow sets to the caller's default branch (`github.event.repository.default_branch`; a name `git check-ref-format` rejects is ignored with a notice), then `origin/main`, then `HEAD~1`. On a push whose `event.before` is zero or unreachable, it logs a notice and does the same. A candidate whose merge-base with HEAD is HEAD itself is skipped. On a default-branch push with no usable `event.before`, the default-branch candidates are therefore skipped, and the gate falls through to the next one: `HEAD~1` when the default branch is `main`, which checks only the tip commit's changes. A commit with no parent and no other candidate compares with itself, so no diff-scoped source-length warnings apply; whole-tree integrity checks and baseline validation still run.
+**Notes:** no `branches:` filter on `pull_request`, because `on.pull_request.branches` matches the BASE and would skip stacked PRs. No `paths:` filter either. The gate checks out the caller into `repo/` with full history, so the merge-base resolves. It checks out its own sources at `job.workflow_sha` into `_pw/`, and fails if that SHA is empty or the checkout landed on a different commit. Parsing never runs caller code (go/parser, the TypeScript parser for TypeScript and JavaScript, and Python `ast`), so the gate is safe on fork PRs. The parsers run on pinned toolchains: Node 22, the [shared Go patch](.github/actions/setup-go/action.yml), and the `python-version` input (default 3.13). The job fails if `python3` on PATH is not the interpreter `actions/setup-python` installed. Callers must use `pull_request`, not `pull_request_target`, because the latter checks out the base branch. On `pull_request` the checkout is GitHub's merge ref, a merge of the PR head into the base branch's tip at the time the ref was built. The gate compares with that merge commit's first parent, not `pull_request.base.sha`, which GitHub does not refresh when the base branch moves, so commits that reached the base branch after the PR opened are never attributed to the PR. It reads the event from the runner's `GITHUB_EVENT_NAME` and logs a notice when the first parent differs from `base.sha`. If HEAD is not a merge commit, it falls back to the merge-base with `base.sha`. On `workflow_dispatch` there is no event base, so the gate compares HEAD with its merge-base with the first usable candidate: `origin/HEAD`, then `origin/<SIZE_GATE_DEFAULT_BRANCH>`, which the workflow sets to the caller's default branch (`github.event.repository.default_branch`; a name `git check-ref-format` rejects is ignored with a notice), then `origin/main`, then `HEAD~1`. On a push whose `event.before` is zero or unreachable, it logs a notice and does the same. A candidate whose merge-base with HEAD is HEAD itself is skipped. On a default-branch push with no usable `event.before`, the default-branch candidates are therefore skipped, and the gate falls through to the next one: `HEAD~1` when the default branch is `main`, which checks only the tip commit's changes. A commit with no parent and no other candidate compares with itself, so no diff-scoped source-length warnings apply; whole-tree integrity checks and baseline validation still run.
 
 ### `linear-id-required.yml` — Linear issue id required (callable) (LAB-4594)
 
@@ -736,9 +748,7 @@ The check's context is `linear-issue / Linear issue id`. Make it required on the
 | `team-keys` | every team key in the Praetorian workspace on 2026-12-21 | Space- or newline-separated keys an id may start with. Letters and digits only. A team created later needs a release or the full list here |
 | `exempt-authors` | `dependabot[bot]` | Space-separated logins whose pull requests need no issue |
 | `enable-harden-runner` | `true` | Install StepSecurity Harden-Runner |
-| `harden-runner-policy` | `audit` | `audit` or `block`. The check runs offline without checking out the caller. Blocked runners need the exact [pinned Go patch](.github/workflows/linear-id-required.yml) in their tool cache. |
-
-Dependabot updates the `actions/setup-go` SHA. Review Go patch updates separately after the seven-day cooldown and bump `go-version` in the workflow and its [self-test](.github/workflows/test-linear-id-required.yml) together.
+| `harden-runner-policy` | `audit` | `audit` or `block`. The check runs offline without checking out the caller. Blocked runners need the exact [pinned Go patch](.github/actions/setup-go/action.yml) in their tool cache. |
 
 **Rules:**
 

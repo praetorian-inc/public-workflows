@@ -34,3 +34,9 @@ updates:
       - dependency-name: "actions/create-github-app-token"
       - dependency-name: "goreleaser/goreleaser-action"
       - dependency-name: "openai/codex-action"
+  - package-ecosystem: "gomod"
+    directory: "/.github/actions/go-release"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7

@@ -16,6 +16,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - ".github/actions/setup-go/**"
       - ".github/workflows/size-gate.yml"
       - ".github/workflows/test-size-gate.yml"
       - ".github/actions/size-gate/**"
@@ -35,6 +36,7 @@ on:
   push:
     branches: [main]
     paths:
+      - ".github/actions/setup-go/**"
       - ".github/workflows/size-gate.yml"
       - ".github/workflows/test-size-gate.yml"
       - ".github/actions/size-gate/**"
@@ -76,11 +78,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
-        with:
-          go-version-file: .github/actions/size-gate/extract-go/go.mod
-          cache: false
+      - uses: $/.github/actions/setup-go
 
       # Same interpreter as size-gate.yml's python-version default.
       - name: Set up Python

@@ -164,27 +164,12 @@ jobs:
           allowed-endpoints: ${{ inputs.harden-runner-allowed-endpoints }}
           disable-sudo-and-containers: true
 
-      # Load the action from the pinned reusable workflow, never from the caller.
-      - name: Checkout planner
-        id: planner
-        if: >-
-          github.event_name == 'pull_request' && inputs.ci-plan-job != '' &&
-          job.workflow_sha != '' && job.workflow_repository != ''
-        continue-on-error: true
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          sparse-checkout: .github/actions/ci-plan
-          persist-credentials: false
-
       - name: Checkout caller policy and merge parents
         id: caller
-        if: steps.planner.outcome == 'success' && steps.planner.outputs.commit == job.workflow_sha
+        if: github.event_name == 'pull_request' && inputs.ci-plan-job != ''
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          path: caller
           fetch-depth: 2
           sparse-checkout-cone-mode: false
           sparse-checkout: /.github/ci-plan.json
@@ -194,9 +179,8 @@ jobs:
         id: plan
         if: steps.caller.outcome == 'success' && steps.caller.outputs.commit == github.sha
         continue-on-error: true
-        uses: ./.github/actions/ci-plan
+        uses: $/.github/actions/ci-plan
         with:
-          working-directory: caller
           select-job: ${{ inputs.ci-plan-job }}
 
   modcheck:
