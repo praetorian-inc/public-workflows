@@ -78,6 +78,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify-pins:
+    uses: ./.github/workflows/verify-pins.yml
+
   audit:
     name: zizmor + actionlint
     runs-on: ubuntu-24.04
