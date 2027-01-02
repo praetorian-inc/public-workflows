@@ -1,5 +1,4 @@
 name: Test linear-id-required.yml (self-test)
-# Check the released action via workflow_call and the local action with the same defaults.
 
 on:
   pull_request:
@@ -24,18 +23,3 @@ jobs:
     uses: ./.github/workflows/linear-id-required.yml
     permissions:
       contents: read
-
-  linear-action:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: $/.github/actions/setup-go
-      - id: defaults
-        run: yq -r '"inputs=" + (.on.workflow_call.inputs | map_values(.default) | @json)' .github/workflows/linear-id-required.yml >> "$GITHUB_OUTPUT"
-      - uses: ./.github/actions/linear-id
-        with:
-          team-keys: ${{ fromJSON(steps.defaults.outputs.inputs).team-keys }}
-          exempt-authors: ${{ fromJSON(steps.defaults.outputs.inputs).exempt-authors }}

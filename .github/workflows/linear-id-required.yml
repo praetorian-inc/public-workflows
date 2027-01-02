@@ -86,7 +86,7 @@ jobs:
 
       - name: Check the pull request names a Linear issue
         id: check
-        uses: praetorian-inc/public-workflows/.github/actions/linear-id@29394f47a2da9189b6acc26bb3ee2f2b7ac983e0  # v2.23.4
+        uses: $/.github/actions/linear-id
         with:
           team-keys: ${{ inputs.team-keys }}
           exempt-authors: ${{ inputs.exempt-authors }}

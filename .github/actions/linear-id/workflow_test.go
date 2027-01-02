@@ -53,7 +53,7 @@ func TestWorkflow(t *testing.T) {
 		t.Fatal("missing Linear check")
 	}
 	check := job.Steps[i]
-	if !strings.HasPrefix(check.Uses, "praetorian-inc/public-workflows/.github/actions/linear-id@") ||
+	if check.Uses != "$/.github/actions/linear-id" ||
 		!maps.Equal(check.With, map[string]string{
 			"team-keys":      "${{ inputs.team-keys }}",
 			"exempt-authors": "${{ inputs.exempt-authors }}",

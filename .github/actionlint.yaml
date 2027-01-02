@@ -9,7 +9,7 @@ paths:
   # actionlint does not yet recognize GitHub's same-commit action references.
   .github/workflows/*.yml:
     ignore:
-      - 'specifying action "\$/\.github/actions/(ci-plan|go-release|setup-go)" in invalid format because ref is missing'
+      - 'specifying action "\$/\.github/actions/(ci-plan|go-release|linear-id|setup-go)" in invalid format because ref is missing'
   .github/workflows/codex-code.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined in object type'
