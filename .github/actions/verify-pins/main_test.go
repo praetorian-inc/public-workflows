@@ -40,6 +40,14 @@ func TestWorkflowPins(t *testing.T) {
 	}
 }
 
+func TestInvalidWorkflow(t *testing.T) {
+	files := fstest.MapFS{"broken.yml": {Data: []byte("jobs: [")}}
+	_, _, err := readPins(files, "org/ci")
+	if err == nil || !strings.Contains(err.Error(), "broken.yml") {
+		t.Fatalf("expected a parse error naming the broken workflow, got %v", err)
+	}
+}
+
 func TestPinDiagnostics(t *testing.T) {
 	files := fstest.MapFS{
 		"a.yml": {Data: []byte(`jobs:
