@@ -9,6 +9,11 @@ import (
 
 const sha = "0c602372f3d0d038912dd08e159ecc83954a4995"
 
+const tags = `[
+  {"name":"v2.9.3","commit":{"sha":"` + sha + `"}},
+  {"name":"v2.9.4","commit":{"sha":"f970d6f759e1d18e547c7211d387213abcbfe68b"}}
+]`
+
 func TestWorkflowPins(t *testing.T) {
 	const workflow = `jobs:
   build:
@@ -19,6 +24,7 @@ func TestWorkflowPins(t *testing.T) {
       - uses: third/party/check@SHA
       - uses: acme/ciXtools/check@SHA
       - uses: acme/ci.tools/check@main
+      - uses: acme/ci.tools/check@0c602372f3d0d038912dd08e159ecc83954a499z
       # - uses: acme/ci.tools/check@SHA
       - run: |
           uses: acme/ci.tools/example@SHA
@@ -27,7 +33,7 @@ func TestWorkflowPins(t *testing.T) {
 	calls := 0
 	err := verify(files, "acme/ci.tools", func() ([]byte, error) {
 		calls++
-		return []byte("v2.9.4\tother\nv2.9.3\t" + sha + "\n"), nil
+		return []byte(tags), nil
 	})
 	if err != nil || calls != 1 {
 		t.Fatalf("expected one successful lookup, got %d, %v", calls, err)
@@ -36,11 +42,17 @@ func TestWorkflowPins(t *testing.T) {
 
 func TestPinDiagnostics(t *testing.T) {
 	files := fstest.MapFS{
-		"a.yml":  {Data: []byte("jobs:\n  build:\n    uses: 'org/ci/build@" + sha + "'")},
-		"b.yaml": {Data: []byte("jobs:\n  test:\n    steps:\n      - uses: org/ci/b@" + sha + " # v9.xxx # v2.9.3\n      - uses: org/ci/c@" + sha + " # v2.9.4")},
+		"a.yml": {Data: []byte(`jobs:
+  build:
+    uses: 'org/ci/build@` + sha + `'`)},
+		"b.yaml": {Data: []byte(`jobs:
+  test:
+    steps:
+      - uses: org/ci/b@` + sha + ` # v9.xxx # v2.9.3
+      - uses: org/ci/c@` + sha + ` # v2.9.4`)},
 	}
 	err := verify(files, "org/ci", func() ([]byte, error) {
-		return []byte("v2.9.3\t" + sha + "\nv2.9.4\tf970d6f759e1d18e547c7211d387213abcbfe68b\n"), nil
+		return []byte(tags), nil
 	})
 	for _, want := range []string{
 		`"a.yml":3: org/ci@` + sha + ": add a version comment",
